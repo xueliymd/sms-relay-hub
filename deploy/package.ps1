@@ -15,12 +15,63 @@ if (Test-Path -LiteralPath $resolvedOutput) { Remove-Item -LiteralPath $resolved
 
 $staging = Join-Path ([IO.Path]::GetTempPath()) ("sms-relay-deploy-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
+$staging = (Resolve-Path -LiteralPath $staging).Path
+
+function Test-PrivateOrTemporaryArtifact([string]$Name) {
+    return ($Name -like '*_tmp.py' -or $Name -like 'temp_test_*' -or
+        $Name -like '*-PRIVATE-*' -or $Name -like '*-REPAIR-*' -or
+        $Name -eq 'com.smsrelay.webmessage.plist' -or $Name -eq 'com.smsrelay.ve.plist')
+}
+
+function Assert-StagingPath([string]$Path) {
+    $absolute = [IO.Path]::GetFullPath($Path)
+    $prefix = $staging.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    if ($absolute -ne $staging -and -not $absolute.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "refusing to modify a path outside the package staging directory"
+    }
+    return $absolute
+}
+
+function Remove-StagingItem([string]$Path) {
+    $absolute = Assert-StagingPath $Path
+    if (Test-Path -LiteralPath $absolute) { Remove-Item -LiteralPath $absolute -Recurse -Force }
+}
+
+# Skip environments and old packages BEFORE recursion, not after copying GBs.
+function Copy-PackageItem([string]$Source, [string]$Destination) {
+    $item = Get-Item -LiteralPath $Source -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "package source contains a symlink or junction; refusing to follow it"
+    }
+    $relative = $item.FullName.Substring($repositoryRoot.Length + 1).Replace([IO.Path]::DirectorySeparatorChar, '/')
+    $excludedNames = @('node_modules', 'dist', 'build', 'packages', '.theos', '.git', '.work', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'logs', 'screenshots', 'tmp', 'temp')
+    if ($item.Name -in $excludedNames -or $item.Name -like '.venv*') { return }
+    if (Test-PrivateOrTemporaryArtifact $item.Name) { return }
+    if ($relative -in @('deploy/.env', 'web/public/downloads', 'web/public/assets/releases/deploy')) { return }
+    if (-not $item.PSIsContainer -and (
+        ($item.Name -like '.env*' -and $item.Name -ne '.env.example') -or
+        $item.Name -match '\.(db|sqlite|sqlite3)(-(wal|shm))?$' -or
+        $item.Name -match '\.(pyc|tsbuildinfo|p12|pem|key|jks|keystore)$' -or
+        $item.Name -like '*signing.properties' -or $item.Name -like '*.local.*' -or
+        $item.Name -match '^sms-relay-hub-(deploy|update)(-.*)?\.zip$'
+    )) { return }
+    $destinationPath = Assert-StagingPath $Destination
+    if ($item.PSIsContainer) {
+        New-Item -ItemType Directory -Force -Path $destinationPath | Out-Null
+        foreach ($child in Get-ChildItem -LiteralPath $Source -Force) {
+            Copy-PackageItem $child.FullName (Join-Path $destinationPath $child.Name)
+        }
+    } else {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destinationPath) | Out-Null
+        Copy-Item -LiteralPath $Source -Destination $destinationPath -Force
+    }
+}
 $packagedCatalog = $null
 try {
     $publicAssets = Join-Path $repositoryRoot "web/public"
     if (-not (Test-Path -LiteralPath $publicAssets -PathType Container)) { throw "web/public download library is missing" }
-    foreach ($relative in @("backend", "clients/script_api", "clients/air724", "clients/ve-tweak", "deploy", "web", "README.md", ".dockerignore")) {
-        Copy-Item -LiteralPath (Join-Path $repositoryRoot $relative) -Destination (Join-Path $staging $relative) -Recurse -Force
+    foreach ($relative in @("backend", "clients/script_api", "clients/air724", "clients/ve-tweak", "clients/webmessage-relay", "deploy", "web", "README.md", ".dockerignore")) {
+        Copy-PackageItem (Join-Path $repositoryRoot $relative) (Join-Path $staging $relative)
     }
 
     $sessionReportSource = Join-Path $repositoryRoot "docs/SESSION_01A06BD1_HANDOFF.md"
@@ -28,9 +79,9 @@ try {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $sessionReportDestination) | Out-Null
     Copy-Item -LiteralPath $sessionReportSource -Destination $sessionReportDestination -Force
 
-    Get-ChildItem -LiteralPath (Join-Path $staging "backend") -Directory -Force |
-        Where-Object { $_.Name -like ".venv*" } |
-        Remove-Item -Recurse -Force
+    Copy-PackageItem (Join-Path $repositoryRoot "docs/WEBMESSAGE-ROLLOUT.md") (Join-Path $staging "docs/WEBMESSAGE-ROLLOUT.md")
+    Copy-PackageItem (Join-Path $repositoryRoot "docs/WS-OTP-CONSUMPTION-2026-11-17.md") (Join-Path $staging "docs/WS-OTP-CONSUMPTION-2026-11-17.md")
+    Copy-PackageItem (Join-Path $repositoryRoot "docs/WEBMESSAGE-RETRY-90S-2026-11-18.md") (Join-Path $staging "docs/WEBMESSAGE-RETRY-90S-2026-11-18.md")
 
     foreach ($relative in @(
         "web/node_modules",
@@ -45,18 +96,18 @@ try {
         "manager-android"
     )) {
         $path = Join-Path $staging $relative
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+        Remove-StagingItem $path
     }
 
     $legacyDownloads = Join-Path $staging "web/public/downloads"
     if (Test-Path -LiteralPath $legacyDownloads) {
-        Remove-Item -LiteralPath $legacyDownloads -Recurse -Force
+        Remove-StagingItem $legacyDownloads
     }
 
     $releaseRoot = Join-Path $staging "web/public/assets/releases"
     $deployReleaseRoot = Join-Path $releaseRoot "deploy"
     if (Test-Path -LiteralPath $deployReleaseRoot) {
-        Remove-Item -LiteralPath $deployReleaseRoot -Recurse -Force
+        Remove-StagingItem $deployReleaseRoot
     }
 
     $catalogPath = Join-Path $releaseRoot "release-catalog.json"
@@ -89,21 +140,21 @@ try {
     Get-ChildItem -LiteralPath $releaseRoot -Recurse -File | ForEach-Object {
         $relative = $_.FullName.Substring($publicRoot.Length + 1).Replace("\", "/")
         if ($_.Name -ne "release-catalog.json" -and "/$relative" -notin $includedUrls) {
-            Remove-Item -LiteralPath $_.FullName -Force
+            Remove-StagingItem $_.FullName
         }
     }
 
     Get-ChildItem -LiteralPath (Join-Path $publicRoot "assets/downloads") -File |
         Where-Object { $_.Name -like "sms-relay-root-module-*.zip" } |
-        Remove-Item -Force
+        ForEach-Object { Remove-StagingItem $_.FullName }
 
     Get-ChildItem -LiteralPath $staging -Recurse -Directory -Force |
         Where-Object { $_.Name -in @("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache") } |
         Sort-Object FullName -Descending |
-        Remove-Item -Recurse -Force
+        ForEach-Object { Remove-StagingItem $_.FullName }
     Get-ChildItem -LiteralPath $staging -Recurse -File -Force |
         Where-Object { $_.Name -match "\.(db|sqlite|sqlite3)(-(wal|shm))?$" -or $_.Extension -eq ".pyc" } |
-        Remove-Item -Force
+        ForEach-Object { Remove-StagingItem $_.FullName }
 
     # TypeScript incremental build cache. It records absolute paths from whichever
     # machine ran `tsc -b` last (this repo builds the web app inside the image, so a
@@ -111,7 +162,7 @@ try {
     # shipped package. Sweep by extension so a renamed tsconfig cannot smuggle it in.
     Get-ChildItem -LiteralPath $staging -Recurse -File -Force |
         Where-Object { $_.Name -like "*.tsbuildinfo" } |
-        Remove-Item -Force
+        ForEach-Object { Remove-StagingItem $_.FullName }
 
     # Write entries by hand. The built-in archive cmdlet on Windows PowerShell 5.1
     # stores backslash-separated entry names, which makes Info-ZIP on the server
@@ -136,7 +187,7 @@ try {
     }
 }
 finally {
-    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+    Remove-StagingItem $staging
 }
 
 $archive = [IO.Compression.ZipFile]::OpenRead($resolvedOutput)
@@ -149,8 +200,16 @@ try {
         throw "deployment archive stores backslash-separated entry names: $($backslashEntries -join ', ')"
     }
     $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+    if ($names | Where-Object { Test-PrivateOrTemporaryArtifact (Split-Path -Leaf $_) }) {
+        throw "deployment archive contains a private device configuration or temporary verification artifact"
+    }
     $requiredEntries = @(
         "backend/pyproject.toml",
+        "backend/migrations/versions/20261117_0011_otp_delivery_reservation.py",
+        "deploy/UPDATE-1.1.2.md",
+        "deploy/UPDATE-1.1.3.md",
+        "docs/WS-OTP-CONSUMPTION-2026-11-17.md",
+        "docs/WEBMESSAGE-RETRY-90S-2026-11-18.md",
         "deploy/compose.yml",
         "deploy/bootstrap.ps1",
         "deploy/preflight.ps1",
@@ -162,6 +221,15 @@ try {
         "web/public/assets/downloads/air724-otp-websocket/README.md",
         "web/public/assets/downloads/air724-mqtt-ingest.lua",
         "web/public/assets/downloads/ve-tweak-source.zip",
+        "web/public/assets/downloads/com.smsrelay.webmessage_0.1.1_iphoneos-arm.deb",
+        "web/public/assets/downloads/com.smsrelay.webmessage_0.1.1_iphoneos-arm.deb.sha256",
+        "web/public/assets/downloads/webmessage-relay-README.md",
+        "web/public/assets/downloads/ve-relay-README.md",
+        "web/src/veDownloads.ts",
+        "clients/webmessage-relay/README.md",
+        "clients/webmessage-relay/build_package.py",
+        "clients/webmessage-relay/SMSRelayWebMessageClient.m",
+        "clients/webmessage-relay/RetryPolicy.h",
         "clients/script_api/otp_client.py",
         "clients/script_api/README.md",
         "clients/air724/main.lua",
@@ -189,7 +257,8 @@ try {
         "backend/.pytest_cache",
         "backend/.ruff_cache",
         "manager-android",
-        "web/public/downloads"
+        "web/public/downloads",
+        ".work"
     )) {
         if ($names | Where-Object { $_ -eq $forbidden -or $_.StartsWith("$forbidden/") }) {
             throw "deployment archive contains local runtime or secret path: $forbidden"
@@ -247,5 +316,9 @@ try {
     }
 }
 finally { $archive.Dispose() }
+
+$packageHash = (Get-FileHash -LiteralPath $resolvedOutput -Algorithm SHA256).Hash.ToLowerInvariant()
+$checksum = $packageHash + '  ' + [IO.Path]::GetFileName($resolvedOutput) + [char]10
+[IO.File]::WriteAllText($resolvedOutput + '.sha256', $checksum, [Text.UTF8Encoding]::new($false))
 
 Get-Item -LiteralPath $resolvedOutput | Select-Object FullName, Length

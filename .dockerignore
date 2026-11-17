@@ -1,6 +1,7 @@
 .git
 .github
 .tmp
+.work
 backend/.venv
 backend/__pycache__
 backend/.pytest_cache

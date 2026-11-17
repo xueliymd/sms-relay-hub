@@ -1,8 +1,30 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from typing import Any
+from uuid import UUID, uuid4
+
+from fastapi.testclient import TestClient
 
 from app.services.otp_websocket import OtpSubscription, OtpWebSocketBroker
+from app.services.store import store
+
+from .test_relay import create_device, put_sim_profile, webmessage_event
+
+PHONE = "+15550100005"
+OTHER_PHONE = "+15550100006"
+
+
+def persisted_event(client: TestClient, phone: str = PHONE) -> dict[str, Any]:
+    created = create_device(client, client_type="ios_webmessage", auth_kind="bearer")
+    put_sim_profile(client, created["device"]["id"], 0, subscription_id=None, phone_number=phone)
+    response = client.post(
+        "/api/v1/ingest/webmessage",
+        json=webmessage_event(guid=str(uuid4()), body="Your access code is 482731"),
+        headers={"Authorization": f"Bearer {created['credential']['secret']}"},
+    )
+    assert response.status_code == 201
+    event = store.get_otp_delivery(UUID(response.json()["message_id"]))
+    assert event is not None
+    return event
 
 
 class FakeWebSocket:
@@ -13,51 +35,31 @@ class FakeWebSocket:
         self.sent.append(payload)
 
 
-def test_broker_delivers_only_matching_phone_and_optional_filters() -> None:
-    asyncio.run(_test_broker_delivers_only_matching_phone_and_optional_filters())
+def test_broker_delivers_only_matching_phone_and_optional_filters(client: TestClient) -> None:
+    event = persisted_event(client)
+    other_event = persisted_event(client, OTHER_PHONE)
+    asyncio.run(_test_broker_delivers_only_matching_phone_and_optional_filters(event, other_event))
 
 
-async def _test_broker_delivers_only_matching_phone_and_optional_filters() -> None:
+async def _test_broker_delivers_only_matching_phone_and_optional_filters(
+    event: dict[str, Any], other_event: dict[str, Any],
+) -> None:
     broker = OtpWebSocketBroker()
     socket = FakeWebSocket()
     subscription = OtpSubscription(phone_number="+15550100005", sender="Service", keyword="code")
     await broker.add(socket, subscription)
 
-    await broker.publish(
-        {
-            "type": "otp",
-            "otp_id": str(uuid4()),
-            "message_id": str(uuid4()),
-            "phone_number": "+15550100005",
-            "sender": "Service Relay",
-            "body": "Your access code is 482731",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
-            "code": "482731",
-        }
-    )
-    await broker.publish(
-        {
-            "type": "otp",
-            "otp_id": str(uuid4()),
-            "message_id": str(uuid4()),
-            "phone_number": "+15550100006",
-            "sender": "Service Relay",
-            "body": "Your access code is 111111",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
-            "code": "111111",
-        }
-    )
+    assert await broker.publish(event)
+    assert not await broker.publish(other_event)
 
     assert [item["code"] for item in socket.sent] == ["482731"]
 
 
-def test_broker_removes_socket_when_send_fails() -> None:
-    asyncio.run(_test_broker_removes_socket_when_send_fails())
+def test_broker_removes_socket_when_send_fails(client: TestClient) -> None:
+    asyncio.run(_test_broker_removes_socket_when_send_fails(persisted_event(client)))
 
 
-async def _test_broker_removes_socket_when_send_fails() -> None:
+async def _test_broker_removes_socket_when_send_fails(event: dict[str, Any]) -> None:
     broker = OtpWebSocketBroker()
 
     class BrokenSocket(FakeWebSocket):
@@ -66,16 +68,20 @@ async def _test_broker_removes_socket_when_send_fails() -> None:
 
     socket = BrokenSocket()
     await broker.add(socket, OtpSubscription(phone_number="+15550100005"))
-    await broker.publish({"type": "otp", "phone_number": "+15550100005", "code": "123456"})
+    assert not await broker.publish(event)
     assert await broker.count() == 0
 
 
-def test_slow_socket_does_not_block_other_subscribers() -> None:
-    asyncio.run(_test_slow_socket_does_not_block_other_subscribers())
+def test_slow_socket_does_not_block_delivery_to_another_phone(client: TestClient) -> None:
+    slow_event = persisted_event(client)
+    fast_event = persisted_event(client, OTHER_PHONE)
+    asyncio.run(_test_slow_socket_does_not_block_other_subscribers(slow_event, fast_event))
 
 
-async def _test_slow_socket_does_not_block_other_subscribers() -> None:
-    broker = OtpWebSocketBroker(send_timeout_seconds=1.0)
+async def _test_slow_socket_does_not_block_other_subscribers(
+    slow_event: dict[str, Any], fast_event: dict[str, Any],
+) -> None:
+    broker = OtpWebSocketBroker(send_timeout_seconds=5.0)
     slow_started = asyncio.Event()
     release_slow = asyncio.Event()
     fast_sent = asyncio.Event()
@@ -91,17 +97,19 @@ async def _test_slow_socket_does_not_block_other_subscribers() -> None:
             await super().send_json(payload)
             fast_sent.set()
 
-    subscription = OtpSubscription(phone_number="+15550100005")
-    await broker.add(SlowSocket(), subscription)
-    await broker.add(FastSocket(), subscription)
-
-    publish_task = asyncio.create_task(
-        broker.publish({"type": "otp", "phone_number": "+15550100005", "code": "123456"})
-    )
-    await asyncio.wait_for(slow_started.wait(), timeout=0.1)
-    await asyncio.wait_for(fast_sent.wait(), timeout=0.1)
-    release_slow.set()
-    await publish_task
+    slow, fast = SlowSocket(), FastSocket()
+    await broker.add(slow, OtpSubscription(PHONE))
+    await broker.add(fast, OtpSubscription(OTHER_PHONE))
+    publish_task = asyncio.create_task(broker.publish(slow_event))
+    try:
+        await asyncio.wait_for(slow_started.wait(), timeout=2)
+        assert await asyncio.wait_for(broker.publish(fast_event), timeout=2)
+        assert fast_sent.is_set()
+        assert not slow.sent
+    finally:
+        release_slow.set()
+        await publish_task
+    assert len(slow.sent) == len(fast.sent) == 1
 
 
 def test_subscription_normalizes_phone_number() -> None:

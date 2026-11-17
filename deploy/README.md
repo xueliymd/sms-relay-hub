@@ -1,5 +1,11 @@
 # Compose 部署
 
+## 1.1.3 更新
+
+已有平台请使用本包的 UPDATE-1.1.3.md，不要重新初始化。此次同步 WebMessage 0.1.1 预编译 deb、下载二维码、默认 90 秒配置和手动改秒数教程；Ve 教程增加官方 2.3.4 Pre-release 的两种 deb 直链/二维码，区分官方功能与本平台源码集成。保留此前 WS 自动消耗、取码页刷新、10 分钟默认取码及所有本地修复。
+
+更新器保留原配置及数据库，将版本字段推进到 1.1.3，自动运行既有未应用迁移并等待容器健康后才报告完成，本版没有新增迁移。手机要从旧固定 180 秒改到 90 秒，需单独升级伴生插件 0.1.1；升级服务器不会自动升级手机。新插件兼容旧配置、不需要重填 Token，之后 RetryWindowSeconds 可手动设为 1–180 的整数。当前已通过 USB 安装新版的 iPhone 无需再装，Android/Root/现有取码脚本不必为此次教程修改。
+
 ## 配置
 
 在服务器上只上传发布包，不上传工作区和 `deploy/.env`：
@@ -10,7 +16,7 @@ pwsh -NoProfile -File deploy/package.ps1
 
 把生成的 `deploy/dist/sms-relay-hub-deploy.zip` 上传到服务器后解压，再在服务器上执行下面的初始化和 Compose 命令。
 
-全量部署包不嵌入容器全量包和容器在线更新包，只内置 Root 模块、iPhone 快捷指令、Android 采集端、Android 管理端和 Air724 脚本资源。打包默认保留各客户端最近两个版本；只做服务器更新时可用 `pwsh -NoProfile -File deploy/package.ps1 -ReleaseHistory 1` 生成仅含最新版的精简包，减少上传体积。执行 `pwsh -NoProfile -File deploy/prune-dist.ps1 -Keep 2` 可把本机 `deploy/dist` 中更旧的全量/更新包移动到 `.backups/deploy-dist`，不会删除文件。
+全量部署包不嵌入容器全量包和容器在线更新包，只内置 Root 模块、iPhone 快捷指令、Android 采集端、Android 管理端和 Air724 脚本资源。`package.ps1` 默认保留各客户端最近两个版本；服务器更新入口 `package-update.ps1` 默认只带各客户端最新版，仍包含完整服务器源码及公开资源，不是增量补丁。需要额外保留客户端上一版时，可显式传入 `-ReleaseHistory 2`。执行 `pwsh -NoProfile -File deploy/prune-dist.ps1 -Keep 2` 可把本机 `deploy/dist` 中更旧的全量/更新包移动到 `.backups/deploy-dist`，不会删除文件。
 
 ```powershell
 pwsh -File deploy/bootstrap.ps1

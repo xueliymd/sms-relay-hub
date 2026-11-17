@@ -14,7 +14,7 @@ from cryptography.exceptions import InvalidTag
 from fastapi.testclient import TestClient
 from sqlalchemy import event, func, select, update
 
-from app.api.relay import build_shortcut_payload
+from app.api.relay import build_shortcut_payload, build_webmessage_payload
 from app.core.crypto import EncryptedValue
 from app.db.models import (
     ApiClientModel,
@@ -647,6 +647,148 @@ def test_shortcut_ingest_rejects_an_invalid_device_token(client: TestClient) -> 
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "invalid_device_token"
+
+
+def webmessage_event(**overrides: Any) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "guid": "5F9EB497-5E11-4B2A-A99A-8A23756D2B1A",
+        "sender": "Service Relay",
+        "body": "Your verification code is 482731",
+        "received_at": datetime.now(timezone.utc).isoformat(),
+        "service": "SMS",
+        "is_from_me": False,
+        "client_version": "webmessage-relay-0.1.0",
+    }
+    event.update(overrides)
+    return event
+
+
+def test_build_webmessage_payload_derives_a_stable_id_from_the_guid() -> None:
+    first = build_webmessage_payload(webmessage_event())
+    retry = build_webmessage_payload(webmessage_event())
+
+    assert first["client_message_id"] == retry["client_message_id"]
+    assert first["client_message_id"].startswith("ios-webmessage-v1:")
+    assert first["source"] == "ios_webmessage"
+    assert first["metadata"]["ingest_mode"] == "webmessage_http"
+    assert "5F9EB497" not in json.dumps(first["metadata"])
+
+
+def test_webmessage_bearer_ingest_needs_no_device_or_signature_headers(
+    client: TestClient,
+) -> None:
+    created = create_device(client, client_type="ios_webmessage", auth_kind="bearer")
+    token = created["credential"]["secret"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    event_payload = webmessage_event()
+    first = client.post(
+        "/api/v1/ingest/webmessage", json=event_payload, headers=headers
+    )
+    duplicate = client.post(
+        "/api/v1/ingest/webmessage", json=event_payload, headers=headers
+    )
+
+    assert first.status_code == 201
+    assert first.json()["duplicate"] is False
+    assert duplicate.status_code == 200
+    assert duplicate.json()["duplicate"] is True
+    listed = client.get("/api/v1/admin/messages", headers=ADMIN_HEADERS).json()
+    assert len(listed) == 1
+    assert listed[0]["device_id"] == created["device"]["id"]
+    assert listed[0]["source"] == "ios_webmessage"
+    assert listed[0]["sender"] == "Service Relay"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"is_from_me": True},
+        {"is_from_me": 1},
+        {"guid": ""},
+        {"sender": ""},
+        {"body": ""},
+        {"received_at": "not-a-date"},
+    ],
+)
+def test_webmessage_ingest_rejects_outgoing_or_incomplete_events(
+    client: TestClient, mutation: dict[str, Any]
+) -> None:
+    created = create_device(client, client_type="ios_webmessage", auth_kind="bearer")
+    response = client.post(
+        "/api/v1/ingest/webmessage",
+        json=webmessage_event(**mutation),
+        headers={"Authorization": f"Bearer {created['credential']['secret']}"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_message"
+    assert client.get("/api/v1/admin/messages", headers=ADMIN_HEADERS).json() == []
+
+
+def test_webmessage_endpoint_rejects_a_shortcut_token(client: TestClient) -> None:
+    created = create_device(client, client_type="ios_shortcut", auth_kind="bearer")
+    response = client.post(
+        "/api/v1/ingest/webmessage",
+        json=webmessage_event(),
+        headers={"Authorization": f"Bearer {created['credential']['secret']}"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_message"
+    assert client.get("/api/v1/admin/messages", headers=ADMIN_HEADERS).json() == []
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer invalid-device-token"}])
+def test_webmessage_missing_or_invalid_credentials_cannot_write(
+    client: TestClient, headers: dict[str, str]
+) -> None:
+    response = client.post("/api/v1/ingest/webmessage", json=webmessage_event(), headers=headers)
+    assert response.status_code == 401
+    assert client.get("/api/v1/admin/messages", headers=ADMIN_HEADERS).json() == []
+
+
+def test_webmessage_manual_phone_routes_code_without_sim_parameters_and_claims_once(
+    client: TestClient,
+) -> None:
+    created = create_device(client, client_type="ios_webmessage", auth_kind="bearer")
+    device_id = created["device"]["id"]
+    phone = "+15550100005"
+    put_sim_profile(client, device_id, 0, subscription_id=None, phone_number=phone)
+    event_payload = webmessage_event()
+    headers = {"Authorization": f"Bearer {created['credential']['secret']}"}
+    response = client.post("/api/v1/ingest/webmessage", json=event_payload, headers=headers)
+    assert response.status_code == 201
+    message = client.get("/api/v1/admin/messages", headers=ADMIN_HEADERS).json()[0]
+    assert message["receiving_identity_status"] == "resolved"
+    assert message["receiving_phone_masked"].endswith("0005")
+    assert message["sim_slot"] is None
+    assert message["subscription_id"] is None
+
+    token = create_claim_client(client)
+    claim_args = {"json": {"phone_number": phone}, "headers": {"Authorization": f"Bearer {token}"}}
+    first = client.post("/api/v1/otp/claim", **claim_args)
+    second = client.post("/api/v1/otp/claim", **claim_args)
+    assert first.status_code == 200
+    assert first.json()["code"] == "482731"
+    assert second.status_code == 404
+
+    # A transport retry after a successful claim must not resurrect the code.
+    duplicate = client.post("/api/v1/ingest/webmessage", json=event_payload, headers=headers)
+    assert duplicate.status_code == 200 and duplicate.json()["duplicate"] is True
+    assert client.post("/api/v1/otp/claim", **claim_args).status_code == 404
+
+
+def test_webmessage_conflicting_guid_does_not_replace_existing_message(client: TestClient) -> None:
+    created = create_device(client, client_type="ios_webmessage", auth_kind="bearer")
+    headers = {"Authorization": f"Bearer {created['credential']['secret']}"}
+    event_payload = webmessage_event()
+    assert client.post("/api/v1/ingest/webmessage", json=event_payload, headers=headers).status_code == 201
+    modified = {**event_payload, "body": "Different message"}
+    conflict = client.post("/api/v1/ingest/webmessage", json=modified, headers=headers)
+    assert conflict.status_code == 409
+    messages = client.get("/api/v1/admin/messages", headers=ADMIN_HEADERS).json()
+    assert len(messages) == 1 and messages[0]["body"] == event_payload["body"]
 
 
 def test_hmac_nonce_replay_is_rejected_after_persistence(client: TestClient) -> None:
@@ -1562,7 +1704,7 @@ def test_otp_websocket_subscription_timeout_is_bounded(client: TestClient) -> No
         relay.WS_SUBSCRIPTION_TIMEOUT_SECONDS = previous
 
 
-def test_otp_websocket_pushes_new_matching_code_without_claiming_it(client: TestClient) -> None:
+def test_otp_websocket_pushes_new_matching_code_and_consumes_without_ack(client: TestClient) -> None:
     created = create_device(client, client_type="root_module", auth_kind="hmac")
     device_id = created["device"]["id"]
     put_sim_profile(client, device_id, 0, subscription_id=5, phone_number="+15550100005")
@@ -1601,14 +1743,18 @@ def test_otp_websocket_pushes_new_matching_code_without_claiming_it(client: Test
     assert event["code"] == "482731"
     assert event["phone_number"] == "+15550100005"
     assert "body" not in event
+    assert "delivery_token" not in event
 
     claimed = client.post(
         "/api/v1/otp/claim",
         json={"phone_number": "+15550100005"},
         headers={"Authorization": f"Bearer {api_token}"},
     )
-    assert claimed.status_code == 200
-    assert claimed.json()["code"] == "482731"
+    assert claimed.status_code == 404
+    items = client.get("/api/v1/admin/otps", headers=ADMIN_HEADERS).json()
+    assert items[0]["id"] == event["otp_id"]
+    assert items[0]["status"] == "claimed"
+    assert items[0]["claimed_at"] is not None
 
 
 def test_otp_websocket_rejects_a_second_subscription(client: TestClient) -> None:
@@ -2596,3 +2742,99 @@ def test_same_phone_on_two_devices_routes_independently(client: TestClient) -> N
     assert by_id["same-phone-root"]["receiving_identity_status"] == "resolved"
     assert by_id["same-phone-app"]["receiving_identity_status"] == "resolved"
     assert by_id["same-phone-root"]["device_id"] != by_id["same-phone-app"]["device_id"]
+
+
+def test_admin_otp_list_includes_source_summary_without_code(client: TestClient) -> None:
+    """取码记录必须能对上来源短信，但绝不能把验证码明文回给管理端列表。
+
+    这条测试对应线上现象：管理员在"取码记录"里只看到一行状态和两个 UUID，
+    无法判断每条取码属于哪条短信，容易误以为领取/推送失效。
+    """
+    created = create_device(client, client_type="ios_shortcut", auth_kind="bearer")
+    token = created["credential"]["secret"]
+    data = relay_payload(client_id="otp-source-summary-1")
+    data["metadata"]["phone_number"] = "+15550100006"
+    ingested = client.post(
+        "/api/v1/ingest/messages",
+        json=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "X-Idempotency-Key": "otp-source-summary-1",
+        },
+    )
+    assert ingested.status_code == 201
+
+    items = client.get("/api/v1/admin/otps", headers=ADMIN_HEADERS).json()
+    assert len(items) == 1
+    item = items[0]
+    assert item["message_id"] == ingested.json()["message_id"]
+    assert item["status"] == "available"
+    assert item["sender"] == "Service Relay"
+    assert item["body_preview"].startswith("Your one-time access code")
+    assert item["source"] == "ios_shortcut"
+    assert item["device_id"] == created["device"]["id"]
+    assert item["claimed_at"] is None
+    assert item["received_at"]
+    # 安全边界：otps 表的 code 字段不能出现在管理端列表里。正文预览本来就包含
+    # 短信原文（其中可能带验证码），所以这里校验的是"没有 code 字段"和"预览被截断"，
+    # 而不是对正文做字符串匹配。
+    assert "code" not in item
+    assert len(item["body_preview"]) <= 40
+    assert set(item) == {
+        "id",
+        "message_id",
+        "status",
+        "created_at",
+        "expires_at",
+        "claimed_at",
+        "sender",
+        "body_preview",
+        "source",
+        "device_id",
+        "received_at",
+    }
+
+
+def test_admin_otp_list_marks_claimed_code_after_single_claim(client: TestClient) -> None:
+    """一次 Claim 只消耗一条：多条验证码并存时，其余记录必须仍是待领取。
+
+    本测试没有 WS 订阅，HTTP Claim 只把返回的那一条置为 claimed。
+    WS 成功投递也会自动消耗，但不会顺带消耗其他未交付的记录。
+    """
+    created = create_device(client, client_type="ios_shortcut", auth_kind="bearer")
+    token = created["credential"]["secret"]
+    for index, code in enumerate(["482731", "917354", "663120"], start=1):
+        data = relay_payload(
+            client_id=f"otp-multi-{index}",
+            body=f"Your one-time access code is {code}",
+        )
+        data["metadata"]["phone_number"] = "+15550100007"
+        assert (
+            client.post(
+                "/api/v1/ingest/messages",
+                json=data,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Idempotency-Key": f"otp-multi-{index}",
+                },
+            ).status_code
+            == 201
+        )
+
+    api_token = create_claim_client(client)
+    claimed = client.post(
+        "/api/v1/otp/claim",
+        json={"phone_number": "+15550100007"},
+        headers={"Authorization": f"Bearer {api_token}"},
+    )
+    assert claimed.status_code == 200
+    # 取码按"消息最新优先"返回：663120 是最后上报的一条。
+    assert claimed.json()["code"] == "663120"
+
+    items = client.get("/api/v1/admin/otps", headers=ADMIN_HEADERS).json()
+    statuses = {item["status"] for item in items}
+    assert statuses == {"available", "claimed"}
+    assert sum(1 for item in items if item["status"] == "claimed") == 1
+    assert sum(1 for item in items if item["status"] == "available") == 2
+    claimed_item = next(item for item in items if item["status"] == "claimed")
+    assert claimed_item["claimed_at"] is not None

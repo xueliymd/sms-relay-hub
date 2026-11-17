@@ -278,6 +278,32 @@ def test_server_package_excludes_local_runtime_and_secret_files() -> None:
     assert "manager-android" in package_script
     assert "*.p12" in package_script
     assert "*signing.properties" in package_script
+    assert "*_tmp.py" in package_script
+    assert "*-PRIVATE-*" in package_script
+    assert "*-REPAIR-*" in package_script
+    assert "com.smsrelay.webmessage.plist" in package_script
+
+
+def test_server_package_requires_current_ios_binary_configuration_and_guides() -> None:
+    package_script = (ROOT / "deploy" / "package.ps1").read_text(encoding="utf-8")
+    for path in (
+        "deploy/UPDATE-1.1.3.md",
+        "clients/webmessage-relay/RetryPolicy.h",
+        "web/public/assets/downloads/com.smsrelay.webmessage_0.1.1_iphoneos-arm.deb",
+        "web/public/assets/downloads/com.smsrelay.webmessage_0.1.1_iphoneos-arm.deb.sha256",
+        "web/public/assets/downloads/webmessage-relay-README.md",
+        "web/public/assets/downloads/ve-relay-README.md",
+        "web/src/veDownloads.ts",
+    ):
+        assert path in package_script
+        assert (ROOT / path).is_file()
+    for client, filename in (
+        ("webmessage-relay", "webmessage-relay-README.md"),
+        ("ve-tweak", "ve-relay-README.md"),
+    ):
+        assert (ROOT / "clients" / client / "README.md").read_bytes() == (
+            ROOT / "web/public/assets/downloads" / filename
+        ).read_bytes()
 
 
 def test_server_package_writes_forward_slash_zip_entry_names() -> None:
@@ -379,6 +405,8 @@ def test_container_update_package_preserves_release_store_and_matches_catalog() 
     apply_update = (ROOT / "deploy" / "apply-update.sh").read_text(encoding="utf-8")
 
     assert "ExcludeReleaseStore" not in package_update
+    assert "[int]$ReleaseHistory = 1" in package_update
+    assert "-ReleaseHistory $ReleaseHistory" in package_update
     assert "ExcludeReleaseStore" not in package_script
     assert "web/public/assets/releases" in package_script
     # A shipped package must not carry the TypeScript incremental build cache: it embeds

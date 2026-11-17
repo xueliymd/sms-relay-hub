@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+umask 077
+
+if [ "${1:-}" != configure ]; then exit 0; fi
+configuration=/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist
+daemon=/Library/LaunchDaemons/com.sgtaziz.webmessage.plist
+report=/var/mobile/Documents/sms-relay-webmessage-status.txt
+if [ -L "$configuration" ]; then
+    printf '%s\n' 'SMS Relay: configuration must not be a symlink' >&2
+    exit 1
+fi
+if [ ! -e "$configuration" ]; then
+    (set -C; cat > "$configuration" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Enabled</key><false/>
+<key>BaseURL</key><string></string>
+<key>Token</key><string></string>
+<key>RetryWindowSeconds</key><integer>90</integer>
+</dict></plist>
+PLIST
+    )
+fi
+if [ ! -f "$configuration" ]; then exit 1; fi
+if command -v plutil >/dev/null 2>&1; then plutil -lint "$configuration" >/dev/null; fi
+chown root:wheel "$configuration"
+chmod 0600 "$configuration"
+
+# Only the WebMessage daemon is reloaded. Never respring or reboot the phone.
+reload_result=not_loaded
+if launchctl list com.sgtaziz.webmessage >/dev/null 2>&1; then
+    if launchctl kickstart -k system/com.sgtaziz.webmessage >/dev/null 2>&1; then
+        reload_result=kickstart_ok
+    elif launchctl unload "$daemon" >/dev/null 2>&1 && launchctl load "$daemon" >/dev/null 2>&1; then
+        reload_result=reload_ok
+    else
+        reload_result=reload_failed
+    fi
+else
+    printf '%s\n' 'SMS Relay: installed; WebMessage is not loaded yet'
+fi
+if [ "$reload_result" = reload_failed ]; then
+    printf '%s\n' 'SMS Relay: please reload WebMessage to activate the update; no reboot is needed.' >&2
+fi
+
+# Optional USB/Filza diagnostics contain no credentials, URLs or message data.
+write_report() {
+    if [ -L "$report" ] || [ ! -d /var/mobile/Documents ]; then return 0; fi
+    pending=$(mktemp /var/mobile/Documents/sms-relay-webmessage-status.XXXXXX) || return 0
+    {
+        printf '%s\n' 'SMS Relay installation report: no credentials or message contents'
+        printf '%s\n' 'companion_version=0.1.1' 'existing_connection_preserved=yes'
+        printf '%s\n' 'default_retry_window_seconds=90' 'retry_configuration_key=RetryWindowSeconds'
+        printf 'daemon_reload=%s\n' "$reload_result"
+        stat -f 'relay_config_uid=%u gid=%g mode=%OLp' "$configuration" 2>/dev/null || true
+        launchctl list com.sgtaziz.webmessage 2>/dev/null | while IFS= read -r line; do
+            case "$line" in *PID*|*LastExitStatus*) printf '%s\n' "$line" ;; esac
+        done || true
+    } > "$pending"
+    chown mobile:mobile "$pending" && chmod 0644 "$pending" && mv -f "$pending" "$report"
+}
+write_report || true
+printf '%s\n' 'SMS Relay: existing platform address and Token preserved.'
+printf '%s\n' 'SMS Relay: RetryWindowSeconds is optional (integer 1-180); default is 90 seconds.'
+printf '%s\n' 'SMS Relay: only WebMessage was reloaded. No respring or reboot.'

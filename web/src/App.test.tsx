@@ -124,6 +124,12 @@ beforeEach(() => {
             credential: { type: "script_api", secret: "srh_api_air724-one-time-token" },
           });
         }
+        if (payload.client_type === "ios_webmessage") {
+          return jsonResponse({
+            device: { ...device, client_type: "ios_webmessage", auth_kind: "bearer" },
+            credential: { type: "bearer", secret: "one-time-neutral-secret" },
+          });
+        }
         return jsonResponse({
           device,
           credential: { type: "hmac", secret: "one-time-neutral-secret" },
@@ -262,7 +268,7 @@ test("shows shared runtime monitoring, live messages, and release history", asyn
   fireEvent.click(screen.getByRole("button", { name: "登录" }));
   await screen.findByText("Authorized Android");
 
-  fireEvent.click(screen.getByRole("tab", { name: "总览" }));
+  await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "总览" })); });
   expect(await screen.findByRole("heading", { name: "平台运行信息" })).toBeInTheDocument();
   expect(screen.getByText("平台版本 1.0.11")).toBeInTheDocument();
   expect(screen.getByText("Android 1.0.11")).toBeInTheDocument();
@@ -275,8 +281,8 @@ test("shows shared runtime monitoring, live messages, and release history", asyn
 
   fireEvent.change(screen.getByLabelText("选择设备"), { target: { value: "device-1" } });
   expect(screen.getByLabelText("选择设备")).toHaveValue("device-1");
-  fireEvent.click(screen.getByRole("tab", { name: "总览" }));
-  fireEvent.click(screen.getByRole("tab", { name: "消息" }));
+  await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "总览" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "消息" })); });
   expect(screen.getByLabelText("选择设备")).toHaveValue("");
 });
 
@@ -477,7 +483,7 @@ test("switches the device tutorial to the iPhone Shortcut workflow", async () =>
   expect(screen.getByRole("img", { name: "信息自动化触发配置示例" })).toBeInTheDocument();
 });
 
-test("opens the iOS Ve notification hook tutorial and exposes the source package", async () => {
+test("separates official Ve deb downloads from the source-only relay integration", async () => {
   render(<App />);
   fireEvent.change(screen.getByLabelText("管理员用户名"), { target: { value: "admin" } });
   fireEvent.change(screen.getByLabelText("管理员密码"), { target: { value: "neutral-admin-password-123456" } });
@@ -494,10 +500,78 @@ test("opens the iOS Ve notification hook tutorial and exposes the source package
     expect.stringMatching(/^data:image\/png;base64,/),
   );
   expect(screen.getByText(/不是预编译 deb/)).toBeInTheDocument();
+  expect(screen.getByText(/不适用于 iPhone 6/)).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "WingCH/Ve" })).toHaveAttribute("href", "https://github.com/WingCH/Ve");
+  expect(screen.getByRole("link", { name: "下载官方 Ve 2.3.4 · 标准 rootless .deb" })).toHaveAttribute(
+    "href", "https://github.com/WingCH/Ve/releases/download/2.3.4/codes.wingchan.ve-enhanced_2.3.4_rootless_iphoneos-arm64.deb",
+  );
+  expect(screen.getByRole("link", { name: "下载官方 Ve 2.3.4 · RootHide / Relaxin .deb" })).toHaveAttribute(
+    "href", "https://github.com/WingCH/Ve/releases/download/2.3.4/codes.wingchan.ve-enhanced_2.3.4_roothide-relaxin_iphoneos-arm64e.deb",
+  );
+  expect(await screen.findByRole("img", { name: "官方 Ve 标准 rootless deb 下载二维码" })).toHaveAttribute(
+    "src", expect.stringMatching(/^data:image\/png;base64,/),
+  );
+  expect(await screen.findByRole("img", { name: "官方 Ve RootHide / Relaxin deb 下载二维码" })).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "下载 Ve 完整安装与对接说明" })).toHaveAttribute("href", "/assets/downloads/ve-relay-README.md");
+  expect(screen.getByText(/官方 deb 不含本平台的 SMS Relay 通道/)).toBeInTheDocument();
+  expect(screen.getByText(/2.3.4 标为 Pre-release，但确实提供两个可下载的官方 deb/)).toBeInTheDocument();
+  expect(screen.getByText(/不能只给官方包导入本平台 plist 就认为接入成功/)).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "先选用途：官方功能与平台对接不是一回事" })).toBeInTheDocument();
+  expect(screen.getByText(/通知正文被系统隐藏或截断/)).toBeInTheDocument();
   expect(screen.getAllByText((_, element) => element?.textContent?.includes("THEOS_PACKAGE_SCHEME=rootless") === true).length).toBeGreaterThan(0);
   expect(screen.getByText("/var/mobile/Library/Preferences/com.smsrelay.ve.plist")).toBeInTheDocument();
 });
+test("shows an installable WebMessage package, safe download QR and the iOS 12 setup order", async () => {
+  sessionStorage.setItem("relay-admin-token", "signed-admin-session");
+  render(<App />);
+  await screen.findByText("Authorized Android");
+  fireEvent.click(screen.getByRole("button", { name: "演示教程" }));
+  fireEvent.click(screen.getByRole("tab", { name: "iOS 12 WebMessage" }));
+
+  expect(screen.getByRole("link", { name: "下载 WebMessage 伴生插件 .deb" })).toHaveAttribute(
+    "href", "/assets/downloads/com.smsrelay.webmessage_0.1.1_iphoneos-arm.deb",
+  );
+  expect(await screen.findByRole("img", { name: "WebMessage deb 下载二维码" })).toHaveAttribute("src", expect.stringMatching(/^data:image/));
+  expect(screen.getByRole("link", { name: "WebMessage 官方源" })).toHaveAttribute("href", "https://sgtaziz.github.io/repo");
+  expect(screen.getByText(/默认 90 秒，从首次事件起算/)).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "自己修改重试时间（无需重装）" })).toBeInTheDocument();
+  expect(screen.getByText(/整数 1–180/)).toBeInTheDocument();
+  expect(screen.getByText(/公网地址必须 HTTPS/)).toBeInTheDocument();
+  expect(screen.getByText(/官方进程仍监听 8180/)).toBeInTheDocument();
+  expect(screen.getByText(/官方 WebMessage 和伴生插件都没有独立桌面 App 图标/)).toBeInTheDocument();
+  expect(screen.getByText(/无需 SSH 也可配置/)).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "4. 手动绑定接收手机号" })).toBeInTheDocument();
+  expect(screen.getByText(/WS 成功投递或 HTTP Claim 成功自动消耗/)).toBeInTheDocument();
+  expect(screen.getByText(/升级服务器不会自动升级手机/)).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: ".deb 是插件安装包" })).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: ".plist 是平台连接配置" })).toBeInTheDocument();
+  expect(screen.getByText(/这就是手动导入的文件，不是 deb/)).toBeInTheDocument();
+  expect(screen.getByText(/配置会自动填写，准确时机是点击/)).toBeInTheDocument();
+  expect(screen.getByText("PUBLIC_BASE_URL")).toBeInTheDocument();
+  expect(screen.getByText(/未配置或页面尚未取得运行信息时/)).toBeInTheDocument();
+  expect(screen.getByText(/已下载的 plist 不会自动更新/)).toBeInTheDocument();
+  expect(screen.getByText("com.sgtaziz.webmessage.plist")).toBeInTheDocument();
+  expect(screen.getByText(/若下载后名称带有/)).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "6. 按顺序检查，不重复安装" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "下载 WebMessage 配置" })).not.toBeInTheDocument();
+});
+
+test("offers a private config download only with a newly generated WebMessage credential", async () => {
+  sessionStorage.setItem("relay-admin-token", "signed-admin-session");
+  render(<App />);
+  await screen.findByText("Authorized Android");
+  expect(screen.queryByRole("button", { name: "下载 WebMessage 配置" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "添加设备" }));
+  fireEvent.change(screen.getByLabelText("设备名称"), { target: { value: "Test WebMessage" } });
+  fireEvent.change(screen.getByLabelText("客户端"), { target: { value: "ios_webmessage" } });
+  fireEvent.click(screen.getByRole("button", { name: "创建设备" }));
+  expect(await screen.findByRole("button", { name: "下载 WebMessage 配置" })).toBeInTheDocument();
+  expect(sessionStorage.getItem("one-time-neutral-secret")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "关闭凭据" }));
+  expect(screen.queryByRole("button", { name: "下载 WebMessage 配置" })).not.toBeInTheDocument();
+});
+
 test("shows Air724 as a managed script consumer instead of an ingest device", async () => {
   render(<App />);
   fireEvent.change(screen.getByLabelText("管理员用户名"), { target: { value: "admin" } });
@@ -526,6 +600,7 @@ test.each([
   ["Android Root", "root_module", "hmac"],
   ["iPhone 快捷指令", "ios_shortcut", "bearer"],
   ["iOS Ve", "ve_tweak", "hmac"],
+  ["iOS WebMessage", "ios_webmessage", "bearer"],
   ["合宙 724 取码", "air724", "script_api"],
   ["合宙 724 MQTT 短信上报", "air724_mqtt", "hmac"],
 ])("enrolls %s with its exact client contract", async (label, clientType, authKind) => {
@@ -1090,4 +1165,90 @@ test("the API tutorial derives the WebSocket URL from the site origin instead of
   expect(pythonSample).toHaveTextContent("asyncio.wait_for(ws.recv(), timeout=170)");
   expect(screen.getByText((_, element) => element?.className === "tutorial-note" && element.textContent?.includes("连接地址") === true))
     .toHaveTextContent(wsUrl);
+});
+
+test("取码记录展示来源短信，取码状态与阅读状态分开渲染", async () => {
+  const original = vi.mocked(fetch).getMockImplementation();
+  expect(original).toBeTruthy();
+  vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/messages") && !init?.method) {
+      return jsonResponse([resolvedMessage]);
+    }
+    if (String(input).endsWith("/otps")) {
+      return jsonResponse([
+        {
+          id: "otp-1",
+          message_id: "message-1",
+          status: "available",
+          created_at: "2026-08-18T00:00:05+00:00",
+          expires_at: "2026-08-18T00:10:00+00:00",
+          claimed_at: null,
+          sender: "Target Service",
+          body_preview: "Your verification code is 482731",
+          source: "root_module",
+          device_id: "device-1",
+          received_at: "2026-08-18T00:00:00+00:00",
+        },
+      ]);
+    }
+    return original!(input, init);
+  });
+
+  render(<App />);
+  fireEvent.change(screen.getByLabelText("管理员用户名"), { target: { value: "admin" } });
+  fireEvent.change(screen.getByLabelText("管理员密码"), { target: { value: "neutral-admin-password-123456" } });
+  fireEvent.click(screen.getByRole("button", { name: "登录" }));
+  await screen.findByText("Authorized Android");
+
+  // 消息页：取码可用与未读必须同时出现，不能互相覆盖。
+  fireEvent.click(screen.getByRole("tab", { name: "消息" }));
+  expect((await screen.findAllByText("待领取")).length).toBeGreaterThan(0);
+  expect(screen.getAllByText("未读").length).toBeGreaterThan(0);
+
+  // 取码记录页：需要看到来源发件人、正文预览和 Claim 消耗说明。
+  fireEvent.click(screen.getByRole("tab", { name: "取码记录" }));
+  expect(await screen.findByText("Target Service")).toBeInTheDocument();
+  expect(screen.getByText("Your verification code is 482731")).toBeInTheDocument();
+  expect(
+    screen.getByText(/WebSocket 成功投递或 HTTP Claim 成功后/),
+  ).toBeInTheDocument();
+  expect(screen.getByText(/1 条记录，1 条待领取/)).toBeInTheDocument();
+});
+
+test.each(["focus", "interval"])("取码记录通过 %s 自动同步领取状态，不需要刷新整页", async (trigger) => {
+  const intervalSpy = vi.spyOn(window, "setInterval");
+  const original = vi.mocked(fetch).getMockImplementation();
+  let claimed = false;
+  vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/otps")) {
+      return jsonResponse([{
+        id: "otp-refresh", message_id: "message-refresh",
+        status: claimed ? "claimed" : "available",
+        expires_at: "2026-11-17T13:30:00+00:00",
+        claimed_at: claimed ? "2026-11-17T13:20:00+00:00" : null,
+        sender: "Refresh Service", body_preview: "test message",
+      }]);
+    }
+    return original!(input, init);
+  });
+  render(<App />);
+  fireEvent.change(screen.getByLabelText("管理员用户名"), { target: { value: "admin" } });
+  fireEvent.change(screen.getByLabelText("管理员密码"), { target: { value: "neutral-admin-password-123456" } });
+  fireEvent.click(screen.getByRole("button", { name: "登录" }));
+  await screen.findByText("Authorized Android");
+  fireEvent.click(screen.getByRole("tab", { name: "取码记录" }));
+  expect(await screen.findByText(/1 条记录，1 条待领取/)).toBeInTheDocument();
+  claimed = true;
+  if (trigger === "focus") {
+    fireEvent.focus(window);
+  } else {
+    // Invoke the installed polling callback without a wall-clock sleep.
+    const tick = intervalSpy.mock.calls.filter(([, delay]) => delay === 2_000).at(-1)?.[0];
+    expect(typeof tick).toBe("function");
+    await act(async () => { if (typeof tick === "function") tick(); });
+  }
+  await waitFor(() => expect(screen.getByText(/1 条记录，0 条待领取/)).toBeInTheDocument());
+  expect(screen.getByText("已领取（已消耗）")).toBeInTheDocument();
+  expect(screen.getByText(/领取于/)).toBeInTheDocument();
+  intervalSpy.mockRestore();
 });

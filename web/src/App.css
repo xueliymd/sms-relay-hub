@@ -117,6 +117,7 @@ td code { color: #38445a; font-size: 12px; }
 .status-badge.active, .status-badge.available, .status-badge.stored { color: #176445; background: #dff2e9; }
 .status-badge.revoked, .status-badge.expired { color: #8d2936; background: #f7e3e6; }
 .status-badge.claimed, .status-badge.redacted { color: #745013; background: #f5ecd9; }
+.status-badge.delivering { color: #24539b; background: #e5edff; }
 .status-badge.resolved, .status-badge.read { color: #176445; background: #dff2e9; }
 .status-badge.unresolved, .status-badge.unread { color: #745013; background: #f5ecd9; }
 .status-badge.conflict { color: #8d2936; background: #f7e3e6; }
@@ -124,6 +125,8 @@ td code { color: #38445a; font-size: 12px; }
 .message-filters label { display: grid; gap: 5px; min-width: 0; color: #4f5b70; font-size: 12px; font-weight: 700; }
 .message-filter-actions { display: flex; gap: 8px; align-items: center; }
 .message-statuses { display: flex; flex-wrap: wrap; gap: 5px; min-width: 120px; }
+.section-note { margin: 0 0 12px; padding: 9px 12px; color: #4b5668; background: #f4f7fb; border: 1px solid #d9e1ec; border-radius: 6px; font-size: 12px; line-height: 1.6; }
+.muted { color: #6b7686; }
 .live-message-panel, .runtime-panel, .release-history-panel { margin: 20px 0; padding: 18px; background: #f8fafc; border: 1px solid #d7dde7; border-radius: 8px; }
 .live-status, .runtime-warning, .runtime-secure, .device-online, .device-offline { display: inline-flex; align-items: center; gap: 5px; width: fit-content; padding: 4px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }
 .live-status, .runtime-secure, .device-online { color: #176243; background: #e8f7ef; border: 1px solid #8fcbb0; }
@@ -192,6 +195,11 @@ td code { color: #38445a; font-size: 12px; }
 .tutorial-qr-panel { display: grid; justify-items: center; gap: 6px; color: #53627a; font-size: 11px; line-height: 1.45; text-align: center; }
 .tutorial-qr { display: block; width: 164px; height: 164px; padding: 5px; background: #fff; border: 1px solid #c5d0e1; border-radius: 8px; }
 .tutorial-qr-placeholder { display: grid; place-items: center; width: 164px; height: 164px; color: #687386; background: #fff; border: 1px dashed #b8c3d3; border-radius: 8px; }
+.tutorial-file-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; margin: 12px 0; }
+.tutorial-file-card { padding: 16px; border: 1px solid #d3d9e2; border-radius: 10px; background: #f8fafc; overflow-wrap: anywhere; }
+.tutorial-file-card h4 { margin: 10px 0 8px; font-size: 16px; color: #17335f; }
+.tutorial-file-card p { margin: 8px 0 0; color: #53627a; line-height: 1.7; }
+.tutorial-section code { overflow-wrap: anywhere; }
 .sim-toolbar { display: flex; justify-content: flex-end; margin: 12px 0; }
 .sim-editor { margin-top: 20px; padding-top: 18px; border-top: 1px solid #d3d9e2; }
 .sim-editor h3 { margin: 0; font-size: 16px; letter-spacing: 0; }
@@ -235,4 +243,11 @@ td code { color: #38445a; font-size: 12px; }
   .tutorial-tab { width: 100%; justify-content: center; }
   .tutorial-download-panel { grid-template-columns: 1fr; }
   .tutorial-qr-panel { justify-self: center; }
+}
+.credential-help {
+  margin: 8px 0 0;
+  max-width: 48rem;
+  font-size: 0.8rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }

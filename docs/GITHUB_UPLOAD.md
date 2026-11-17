@@ -1,6 +1,67 @@
-# 上传到 GitHub · 操作说明（核实于 2026-09-12 22:47）
+# GitHub 备份、恢复与发布
 
-> 本文是**当前仓库真实状态**下核实出来的步骤，不是通用模板。所有数字都是实测。
+## 当前版本：1.1.3（2026-11-18）
+
+本项目已有仓库 [xueliymd/sms-relay-hub](https://github.com/xueliymd/sms-relay-hub)，默认分支是 **main**。无需重新建仓、删除历史或强制推送。后文 2026-09-12 的“没有远端”是首次上传前的历史记录，不能当作当前状态。
+
+### 本轮备份范围
+
+- 在原有 main 历史之上保留此前的设备指令超时、Android / Root 心跳、隐私显示等改动，增加 WebMessage 0.1.1、默认 90 秒可配置重试、WS 自动消耗、并发防重复领取、两款苹果插件教程与完整更新脚本。
+- 跟踪后端、前端、Android、Root、管理端、iOS 快捷指令、Ve 补丁、WebMessage 源码及公开客户端资源。GitHub 自带的 Source code.zip 只代表 Git 源码快照，不等同于经过筛选/校验的服务器更新包。
+- 服务器完整更新 ZIP、对应 .sha256 与不含隐私的核验报告应作为 **v1.1.3 Release 附件**保存，不把 deploy/dist、node_modules、SDK、数据库或本机运行环境提交进源码。发布是否完成以远端 refs、Release 附件及重新拉取的哈希核验为准。
+- 官方 Ve 2.3.4 两种 deb 走上游公开链接；它们不包含本平台上传通道。不能把本仓的 Ve 源码补丁称为已完成真机验收的集成 deb。
+
+### 换电脑后恢复源码
+
+先安装 Git。若仓库要求登录，通过 Git Credential Manager 的 GitHub 官方登录完成授权，不把密码或 Token 填入 URL、脚本或聊天。
+
+```sh
+git clone https://github.com/xueliymd/sms-relay-hub.git
+cd sms-relay-hub
+git fetch --tags origin
+git switch main
+git pull --ff-only origin main
+git status --short
+```
+
+需要固定恢复 1.1.3 时，在已确认 v1.1.3 标签存在后执行 git switch --detach v1.1.3；后续要开发则新建工作分支，不在 detached 状态随意修改。已有本地改动时先检查差异并保存，不使用 reset --hard 覆盖。
+
+### 开发与构建不需要把缓存上传
+
+- 后端依赖在 backend/pyproject.toml；使用 Python 3.12+ 的项目虚拟环境。前端依赖和完整性校验在 web/package-lock.json，执行 npm ci，再运行测试和生产构建。
+- Android / 管理端源码、构建配置与公开 APK 保留；再次签名发布仍需要本机私有签名库，GitHub 源码不能替代签名密钥。
+- Root 原生源码和公开 runtime 保留；Theos / LLVM / iOS SDK 为外部工具链，不与本项目备份混装。WebMessage 已提供可直接安装的公共 deb，无需普通使用者编译。
+- 源码内保留永久回归测试；临时 SMS/号码诊断、私密配置和临时日志不属于必须恢复的源码。
+
+### 更新已有服务器
+
+优先在 [Releases](https://github.com/xueliymd/sms-relay-hub/releases) 下载 v1.1.3 完整更新包和 .sha256，按 deploy/UPDATE-1.1.3.md 更新原安装；不要在已有数据库的服务器上当作新项目重新部署，也不要执行 docker compose down -v。
+
+如果服务器目录并不是 Git checkout，git pull 不适用；本项目支持上传 ZIP，再通过 apply-update.sh 自动检测已有 Compose 项目、备份并更新。GitHub 上传不会自动更新服务器容器或手机插件。
+
+### 删除本机副本前的门槛
+
+1. 从 GitHub 重新克隆，确认远端 main / 标签与预期提交一致。
+2. 对所有应备份文件逐项比对 Git blob / SHA-256；对发布清单的每个资源核对路径、大小和哈希；检查源码、迁移、教程与 deb 都能恢复。
+3. 重新下载 Release 附件并校验，不将“上传请求成功”当作可恢复证据。
+4. 在干净克隆中检查依赖安装、构建和核心回归；记录没有验证的真机/生产部分。
+5. 只清理明确属于本项目且已被远端覆盖的文件。混合工作目录必须逐项识别，不能整目录递归删除；符号链接、junction 或归属不明的文件保留。
+
+### 不在 GitHub 中的私密资料
+
+以下资料要由所有者在私密位置单独保管，不因源码已上传而自动删除：
+
+- 服务器 .env、数据库及数据库备份；包含真实账号、加密密钥、设备绑定和消息数据。
+- Android / 管理端的签名私钥和签名配置；丢失会影响旧应用原签名升级。
+- 手机 com.smsrelay.webmessage.plist / com.smsrelay.ve.plist 连接配置，以及 OpenSSH 私钥等。
+
+源码回拉可恢复程序，**不能恢复未备份的短信数据库、凭据或应用签名私钥**。本机清理不等于可以把这些内容上传到公共仓库。
+
+---
+
+# 历史记录：首次上传前的操作说明（2026-09-12 22:47）
+
+> 下方仅记录 2026-09-12 首次上传前的状态和步骤，不再代表当前仓库状态。以本文件上方的 1.1.3 备份与恢复说明为准。
 
 ## 一、现状（为什么要先看这一节）
 

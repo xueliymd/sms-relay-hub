@@ -1,6 +1,31 @@
 # SMS Relay Hub
 
-自托管的授权设备消息中转平台。Android 与 Root 客户端通过 HMAC 上报；iPhone 可使用“信息”个人自动化/快捷指令（Bearer），也可通过 Ve 通知 Hook 客户端（HMAC）上报。服务端把敏感字段用 AES-256-GCM 加密后保存到 PostgreSQL，并提供一次性访问码 Claim API。
+自托管的授权设备消息中转平台。Android 与 Root 客户端通过 HMAC 上报；iPhone 可使用受系统版本限制的“信息”个人自动化/快捷指令（Bearer）、iOS 12 WebMessage 伴生插件（Bearer），也可通过 Ve 通知 Hook 客户端（HMAC）上报。服务端把敏感字段用 AES-256-GCM 加密后保存到 PostgreSQL，并提供 WS 实时取码及 HTTP Claim 一次性领取接口。
+
+## 1.1.3：WebMessage 默认 90 秒与两款苹果插件教程
+
+- WebMessage 伴生插件 0.1.1：默认上传失败窗口改为 90 秒，RetryWindowSeconds 可在 Filza 中手动设置为 1–180 的整数；旧配置无需改写，成功移除任务、过期不补发、重试不续期，不删除原短信。
+- 平台下载按钮、二维码、生成的 plist 和安装文档同步到新版。手机 deb 升级和服务器更新是两件事，升级平台不会自动升级已安装的插件。
+- WingCH/Ve 教程补齐官方 **2.3.4 Pre-release** 的 rootless / RootHide deb 直链、二维码、安装流程及新功能；不再漏看预发布 Assets。官方包不含本平台通道，需区分官方 deb 与本平台源码集成构建，后者尚未完成兼容真机验收。
+- 保留 1.1.2 的 WS 自动消耗、默认 10 分钟取码及之前的所有本地修复。完整更新包说明见 deploy/UPDATE-1.1.3.md；服务器由用户更新。源码备份、重新克隆与私密配置边界见 [GitHub 备份与恢复](docs/GITHUB_UPLOAD.md)。
+- 已通过 USB 核对 iPhone 6 安装 0.1.1、动态库哈希、WebMessage 重载与原配置保持不变；断网 90 秒截止边界和本版生产服务器更新尚未验收。
+
+## 1.1.2：WS 自动消耗与苹果安装教程（历史更新）
+
+- WS 不再只广播：同一码只向一个匹配领取端交付，服务器发送成功自动 claimed，无需脚本 ACK/回调，不依赖第三方提交结果。HTTP 与 WS 原子竞争，避免重复取码；失败不消耗、不续期。
+- 取码页每 2 秒同步领取状态，标明“投递中 / 已领取（已消耗）”；与短信已读状态独立。
+- 手机插件和既有脚本不需升级；iPhone 6 的安装、配置、新短信上报已核对，手机号采用平台手动绑定。教程补齐 Filza 配置、无桌面图标、下载二维码及 Ve 源码/系统限制。
+- 这是保留前面所有本地修复的完整更新。服务器由用户更新，GitHub 尚未推送；详见 `deploy/UPDATE-1.1.2.md` 和 `docs/WS-OTP-CONSUMPTION-2026-11-17.md`。
+- “已领取”只表示服务器交付完成；无 ACK 时不能确认对端业务代码处理成功，异常断网/崩溃不承诺端到端 exactly-once。
+
+## 1.1.1：iOS 12 WebMessage 接入（历史更新）
+
+- 已提供 arm64 / rootful 的预编译 deb，不再要求用户自行编译。官方 WebMessage 由 Sileo 安装，本插件作为独立伴生组件。
+- 手机只需平台根地址和设备 Token，HTTPS 主动上报，不依赖电脑常开、同一 Wi-Fi 或 WebSocket 客户端。
+- 只处理启用后的新入站事件，旧伴生包 0.1.0 的失败内存重试固定最长 180 秒；0.1.1 起默认 90 秒且可配置，均不续期。平台取码仍默认 10 分钟，平台 1.1.2 起 WS 成功投递和 HTTP Claim 成功都会消耗。
+- 后台新增设备类型、安装步骤、deb 下载二维码，以及只在本机生成的配置下载。
+- 已核对 iPhone 6 / iOS 12.5.8 / Chimera 安装与配置，用户确认新短信入库；尚未覆盖其他机型和 180 秒断网真机边界，上游对 iOS 12 未充分测试。
+- 当前安装说明在 clients/webmessage-relay/README.md；旧版记录保留于 deploy/UPDATE-1.1.1.md 和 deploy/UPDATE-1.1.2.md，本次以 1.1.3 说明为准。
 
 ## 一键部署
 

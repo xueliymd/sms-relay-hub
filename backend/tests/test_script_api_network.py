@@ -150,10 +150,24 @@ def test_external_script_receives_precise_otp_over_real_websocket(tmp_path: Path
             assert delivery_seconds < 2
             print(f"websocket_delivery_ms={delivery_seconds * 1000:.1f}")
 
+            rows = http.get("/api/v1/admin/otps", headers=admin_headers).json()
+            assert rows[0]["message_id"] == event.message_id
+            assert rows[0]["status"] == "claimed"
+            assert rows[0]["claimed_at"] is not None
+            assert script.claim_latest(timeout_seconds=5) is None
+
+            # The WS listener has closed. A later message stays available and
+            # can be recovered once through the unchanged HTTP fallback.
+            payload.update(client_message_id="script-api-network-2",
+                           body="您的验证码是 528193，5分钟内有效。")
+            raw, headers = _hmac_request(device_id, device_secret, payload, nonce="script-api-network-2")
+            fallback = http.post("/api/v1/ingest/messages", content=raw, headers=headers)
+            assert fallback.status_code == 201
             claimed = script.claim_latest(timeout_seconds=5)
             assert claimed is not None
-            assert claimed.code == "739204"
-            assert claimed.message_id == event.message_id
+            assert claimed.code == "528193"
+            assert claimed.message_id == fallback.json()["message_id"]
+            assert claimed.message_id != event.message_id
             assert script.claim_latest(timeout_seconds=5) is None
     finally:
         server.should_exit = True

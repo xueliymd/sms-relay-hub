@@ -55,6 +55,7 @@ DEVICE_CONTRACTS = {
     "android_app": ("hmac", "android_app"),
     "root_module": ("hmac", "root_module"),
     "ios_shortcut": ("bearer", "ios_shortcut"),
+    "ios_webmessage": ("bearer", "ios_webmessage"),
     "ve_tweak": ("hmac", "ve_tweak"),
     "air724_mqtt": ("hmac", "air724_mqtt"),
 }
@@ -1590,7 +1591,7 @@ class RelayStore:
         session.execute(
             delete(OtpModel).where(
                 (OtpModel.status == "expired")
-                | ((OtpModel.status == "available") & (OtpModel.expires_at <= now))
+                | (OtpModel.status.in_(("available", "delivering")) & (OtpModel.expires_at <= now))
                 | (
                     (OtpModel.status == "claimed")
                     & OtpModel.claimed_at.is_not(None)
@@ -1620,6 +1621,48 @@ class RelayStore:
         with self.session_factory() as session:
             models = session.scalars(select(OtpModel).order_by(OtpModel.created_at.desc())).all()
             return [self._otp_from_model(model) for model in models]
+
+    def list_otp_sources(self) -> list[dict[str, Any]]:
+        """管理端取码记录：OTP 生命周期状态 + 来源消息摘要。
+
+        与 list_otps 的区别是带上消息来源（发件人、正文前 40 字、设备与到达时间），
+        便于在后台核对"这条取码属于哪条短信"。这里绝不返回验证码明文：code 只在
+        claim 成功后返回一次，管理端列表没有任何绕过途径。
+        """
+        self.cleanup_otps()
+        with self.session_factory() as session:
+            rows = session.execute(
+                select(OtpModel, MessageModel)
+                .join(MessageModel, MessageModel.id == OtpModel.message_id)
+                .order_by(OtpModel.created_at.desc())
+            ).all()
+            items: list[dict[str, Any]] = []
+            for otp_model, message_model in rows:
+                # MessageModel 只存密文，发件人和正文必须走 _message_from_model 解密；
+                # redacted 记录解出来是空串，页面显示占位符即可。
+                message = self._message_from_model(message_model)
+                body = message.body or ""
+                items.append(
+                    {
+                        "id": str(otp_model.id),
+                        "message_id": str(otp_model.message_id),
+                        "status": otp_model.status,
+                        "created_at": as_utc(otp_model.created_at).isoformat(),
+                        "expires_at": as_utc(otp_model.expires_at).isoformat(),
+                        "claimed_at": (
+                            as_utc(otp_model.claimed_at).isoformat()
+                            if otp_model.claimed_at is not None
+                            else None
+                        ),
+                        "sender": message.sender,
+                        # 正文只取前 40 字供管理员核对来源，避免把整条短信铺进列表。
+                        "body_preview": body[:40],
+                        "source": message.source,
+                        "device_id": str(message.device_id),
+                        "received_at": as_utc(message.received_at).isoformat(),
+                    }
+                )
+            return items
 
     def list_messages(
         self,
@@ -1740,7 +1783,7 @@ class RelayStore:
             return message
 
     def get_otp_delivery(self, message_id: UUID) -> dict[str, Any] | None:
-        """Load one committed OTP for live delivery without claiming it."""
+        """Load a candidate; the broker must reserve it before network delivery."""
         now = utc_now()
         with self.session_factory() as session:
             row = session.execute(
@@ -1770,6 +1813,102 @@ class RelayStore:
                 "received_at": message.received_at.isoformat(),
                 "expires_at": otp.expires_at.isoformat(),
             }
+
+    def reserve_otp_delivery(
+        self,
+        *,
+        otp_id: UUID,
+        message_id: UUID,
+        delivery_token: str,
+        phone_number: str,
+        device_id: str | None = None,
+        sender: str | None = None,
+        keyword: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically exclude HTTP/other WS consumers before sending one OTP.
+
+        Return freshly loaded data, not an earlier event's code or phone. The
+        transaction ends before any network I/O. A crash leaves 'delivering'
+        unavailable until its original expiry rather than risking redelivery.
+        """
+        normalized_phone = normalize_phone_number(phone_number)
+        with self.lock:
+            with self.session_factory.begin() as session:
+                self._begin_write_transaction(session)
+                now = utc_now()
+                statement = (
+                    select(OtpModel, MessageModel)
+                    .join(MessageModel, MessageModel.id == OtpModel.message_id)
+                    .where(
+                        OtpModel.id == str(otp_id),
+                        OtpModel.message_id == str(message_id),
+                        OtpModel.status == "available",
+                        OtpModel.expires_at > now,
+                        MessageModel.redacted.is_(False),
+                        MessageModel.receiving_identity_status == "resolved",
+                    )
+                )
+                if self.is_postgres:
+                    statement = statement.with_for_update(skip_locked=True, of=OtpModel)
+                row = session.execute(statement).first()
+                if row is None:
+                    return None
+                otp_model, message_model = row
+                message = self._message_from_model(message_model)
+                if message.receiving_phone is None or normalize_phone_number(message.receiving_phone) != normalized_phone:
+                    return None
+                if device_id is not None and str(message.device_id) != device_id:
+                    return None
+                if sender and sender.casefold() not in message.sender.casefold():
+                    return None
+                if keyword and keyword.casefold() not in (message.body or "").casefold():
+                    return None
+                otp = self._otp_from_model(otp_model)
+                if not otp.code:
+                    return None
+                changed = session.execute(
+                    update(OtpModel)
+                    .where(OtpModel.id == str(otp_id), OtpModel.status == "available", OtpModel.expires_at > now)
+                    .values(status="delivering", delivery_token=delivery_token)
+                    .execution_options(synchronize_session=False)
+                )
+                if cast(CursorResult[Any], changed).rowcount != 1:
+                    return None
+                return {
+                    "type": "otp",
+                    "otp_id": str(otp.id),
+                    "message_id": str(message.id),
+                    "device_id": str(message.device_id),
+                    "phone_number": normalized_phone,
+                    "sender": message.sender,
+                    "code": otp.code,
+                    "created_at": message.created_at.isoformat(),
+                    "received_at": message.received_at.isoformat(),
+                    "expires_at": otp.expires_at.isoformat(),
+                }
+
+    def finish_otp_delivery(self, *, otp_id: UUID, delivery_token: str, delivered: bool) -> bool:
+        """Settle only the reservation owned by this send attempt."""
+        with self.lock:
+            with self.session_factory.begin() as session:
+                now = utc_now()
+                changed = session.execute(
+                    update(OtpModel)
+                    .where(
+                        OtpModel.id == str(otp_id),
+                        OtpModel.status == "delivering",
+                        OtpModel.delivery_token == delivery_token,
+                    )
+                    .values(
+                        status="claimed" if delivered else "available",
+                        delivery_token=None,
+                        claimed_at=now if delivered else None,
+                    )
+                )
+                success = cast(CursorResult[Any], changed).rowcount == 1
+                if success:
+                    self._audit(session, "access_code.claimed" if delivered else "access_code.delivery_failed", otp_id, {"transport": "websocket"})
+                return success
 
     def get_otp_states(self, message_ids: list[UUID]) -> dict[str, dict[str, Any]]:
         """Batch load OTP status (and code when still deliverable), keyed by message id.
@@ -1855,9 +1994,10 @@ class RelayStore:
         sender: str | None = None,
         keyword: str | None = None,
     ) -> Otp:
-        now = utc_now()
         with self.lock:
             with self.session_factory.begin() as session:
+                self._begin_write_transaction(session)
+                now = utc_now()
                 self._cleanup_otps(session, now)
                 statement = (
                     select(OtpModel, MessageModel)
@@ -1883,11 +2023,17 @@ class RelayStore:
                     if keyword and keyword.lower() not in (message.body or "").lower():
                         continue
                     matching.append((otp_model, message_model, message))
-                if matching:
-                    otp_model, message_model, message = matching[0]
-                    otp_model.status = "claimed"
-                    otp_model.claimed_at = now
-                    self._audit(session, "access_code.claimed", otp_model.id)
+                for otp_model, message_model, message in matching:
+                    changed = session.execute(
+                        update(OtpModel)
+                        .where(OtpModel.id == otp_model.id, OtpModel.status == "available", OtpModel.expires_at > now)
+                        .values(status="claimed", claimed_at=now, delivery_token=None)
+                        .execution_options(synchronize_session=False)
+                    )
+                    if cast(CursorResult[Any], changed).rowcount != 1:
+                        continue
+                    session.refresh(otp_model)
+                    self._audit(session, "access_code.claimed", otp_model.id, {"transport": "http"})
                     return self._otp_from_model(otp_model)
         raise LookupError("otp_not_available")
 
@@ -1925,8 +2071,9 @@ class RelayStore:
                         otp.code_nonce = None
                         otp.code_ciphertext = None
                         otp.code_key_version = None
-                        if otp.status == "available":
+                        if otp.status in ("available", "delivering"):
                             otp.status = "expired"
+                            otp.delivery_token = None
                     self._audit(session, "message.redacted", message.id)
                     redacted += 1
                 self._cleanup_otps(session, utc_now())

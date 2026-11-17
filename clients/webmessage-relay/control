@@ -1,0 +1,9 @@
+Package: com.smsrelay.webmessage
+Name: SMS Relay for WebMessage
+Version: 0.1.1
+Architecture: iphoneos-arm
+Description: Sends newly received iOS messages to SMS Relay Hub over HTTP or HTTPS.
+Maintainer: SMS Relay Hub
+Author: SMS Relay Hub
+Section: Tweaks
+Depends: firmware (>= 12.0), com.sgtaziz.webmessage (>= 0.6.2)

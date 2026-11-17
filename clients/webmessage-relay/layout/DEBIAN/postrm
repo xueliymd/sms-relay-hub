@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+# Keep the local configuration for a reinstall. The package never stores SMS.
+case "$1" in
+    remove|purge)
+        if launchctl list com.sgtaziz.webmessage >/dev/null 2>&1; then
+            launchctl kickstart -k system/com.sgtaziz.webmessage || true
+        fi
+        ;;
+esac

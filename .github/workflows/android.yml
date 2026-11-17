@@ -19,7 +19,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      # setup-android 默认只装 cmdline-tools；CI 里这一步曾因为自动解析不到
+      # platform 35 而整步失败（远端 run 43582042151）。改为显式列出所需组件，
+      # 让失败点落在"缺哪个包"而不是模糊的 action 内部错误。
       - uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"

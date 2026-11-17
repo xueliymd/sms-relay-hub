@@ -1,7 +1,7 @@
 export type AdminDevice = {
   id: string;
   name: string;
-  client_type: "android_app" | "root_module" | "ios_shortcut" | "ve_tweak" | "air724" | "air724_mqtt";
+  client_type: "android_app" | "root_module" | "ios_shortcut" | "ios_webmessage" | "ve_tweak" | "air724" | "air724_mqtt";
   auth_kind: "hmac" | "bearer" | "script_api";
   active: boolean;
   online?: boolean;
@@ -28,7 +28,7 @@ export type AdminMessage = {
   subscription_id: number | null;
   receiving_phone_masked: string | null;
   receiving_identity_status: "resolved" | "unresolved" | "conflict";
-  otp_status: "available" | "claimed" | "expired" | null;
+  otp_status: "available" | "delivering" | "claimed" | "expired" | null;
   otp_code?: string | null;
   read_at: string | null;
   metadata: Record<string, unknown>;

@@ -29,12 +29,14 @@ import { DeviceCommandsPanel } from "./components/DeviceCommandsPanel";
 import { LiveMessagePanel } from "./components/LiveMessagePanel";
 import { ReleaseHistoryPanel } from "./components/ReleaseHistoryPanel";
 import { RuntimePanel } from "./components/RuntimePanel";
+import { downloadWebMessageConfiguration, WEBMESSAGE_DEB_PATH } from "./webmessageConfig";
+import { VE_OFFICIAL_DOWNLOADS, VE_OFFICIAL_RELEASE_URL, VE_OFFICIAL_VERSION } from "./veDownloads";
 import "./App.css";
 
 type Device = {
   id: string;
   name: string;
-  client_type: "android_app" | "root_module" | "ios_shortcut" | "ve_tweak" | "air724" | "air724_mqtt";
+  client_type: "android_app" | "root_module" | "ios_shortcut" | "ios_webmessage" | "ve_tweak" | "air724" | "air724_mqtt";
   auth_kind: "hmac" | "bearer" | "script_api";
   active: boolean;
   online?: boolean;
@@ -61,7 +63,7 @@ type Message = {
   subscription_id: number | null;
   receiving_phone_masked: string | null;
   receiving_identity_status: "resolved" | "unresolved" | "conflict";
-  otp_status: "available" | "claimed" | "expired" | null;
+  otp_status: "available" | "delivering" | "claimed" | "expired" | null;
   read_at: string | null;
   metadata: Record<string, unknown>;
   redacted: boolean;
@@ -70,8 +72,16 @@ type Message = {
 type AccessCode = {
   id: string;
   message_id: string;
-  status: "available" | "claimed" | "expired";
+  status: "available" | "delivering" | "claimed" | "expired";
   expires_at: string;
+  // 以下为管理端来源摘要，旧后端不返回时保持可选，页面降级为占位符。
+  created_at?: string;
+  claimed_at?: string | null;
+  sender?: string;
+  body_preview?: string;
+  source?: string;
+  device_id?: string | null;
+  received_at?: string;
 };
 
 type ApiClientRecord = {
@@ -138,6 +148,7 @@ const clientOptions: { value: Device["client_type"]; label: string; authKind: De
   { value: "android_app", label: "Android 应用", authKind: "hmac" },
   { value: "root_module", label: "Android Root", authKind: "hmac" },
   { value: "ios_shortcut", label: "iPhone 快捷指令", authKind: "bearer" },
+  { value: "ios_webmessage", label: "iOS WebMessage", authKind: "bearer" },
   { value: "ve_tweak", label: "iOS Ve", authKind: "hmac" },
   { value: "air724", label: "合宙 724 取码", authKind: "script_api" },
   { value: "air724_mqtt", label: "合宙 724 MQTT 短信上报", authKind: "hmac" },
@@ -242,6 +253,7 @@ export default function App() {
   const [clientType, setClientType] = useState<Device["client_type"]>("android_app");
   const [oneTimeSecret, setOneTimeSecret] = useState<string | null>(null);
   const [oneTimeSecretLabel, setOneTimeSecretLabel] = useState("设备鉴权密钥（仅显示一次）");
+  const [oneTimeSecretClient, setOneTimeSecretClient] = useState<Device["client_type"] | null>(null);
   const [enrollmentQr, setEnrollmentQr] = useState<(EnrollmentQrResponse & { dataUrl: string }) | null>(null);
   const [apiClientToken, setApiClientToken] = useState<string | null>(null);
   const [purgeTarget, setPurgeTarget] = useState<Device | null>(null);
@@ -305,6 +317,39 @@ export default function App() {
       window.clearInterval(interval);
     };
   }, [adminToken, connected, hasMessageFilters]);
+
+  useEffect(() => {
+    if (!connected || !adminToken.trim() || (activeTab !== "codes" && activeTab !== "overview")) return undefined;
+    let active = true;
+    let refreshing = false;
+    let refreshQueued = false;
+    const refresh = async (): Promise<void> => {
+      if (document.hidden) return;
+      if (refreshing) { refreshQueued = true; return; }
+      refreshing = true;
+      do {
+        refreshQueued = false;
+        try {
+          const nextCodes = await adminRequest<AccessCode[]>("/api/v1/admin/otps", adminToken);
+          if (active && Array.isArray(nextCodes)) setCodes(nextCodes);
+        } catch {
+          // Preserve the last good snapshot; a failed request is not a claim.
+        }
+      } while (active && refreshQueued);
+      refreshing = false;
+    };
+    const onVisible = (): void => { void refresh(); };
+    void refresh();
+    const interval = window.setInterval(onVisible, 2_000);
+    window.addEventListener("focus", onVisible);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onVisible);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [activeTab, adminToken, connected]);
 
   useEffect(() => {
     if (!connected || activeTab !== "messages" || !adminToken.trim() || devices.length === 0) {
@@ -496,6 +541,7 @@ export default function App() {
       });
       setOneTimeSecretLabel(created.credential.type === "script_api" ? "脚本 API 令牌（仅显示一次）" : "设备鉴权密钥（仅显示一次）");
       setOneTimeSecret(created.credential.secret);
+      setOneTimeSecretClient(created.device.client_type);
       setShowCreate(false);
       setDeviceName("");
       await loadAll(adminToken, "设备已创建");
@@ -515,6 +561,7 @@ export default function App() {
       );
       setOneTimeSecretLabel(rotated.credential.type === "script_api" ? "脚本 API 令牌（仅显示一次）" : "设备鉴权密钥（仅显示一次）");
       setOneTimeSecret(rotated.credential.secret);
+      setOneTimeSecretClient(device.client_type);
       setNotice("设备密钥已轮换，请立即更新客户端配置");
     } catch (error) {
       setNotice(`轮换失败：${error instanceof Error ? error.message : "unknown_error"}`);
@@ -568,6 +615,7 @@ export default function App() {
       );
       setOneTimeSecretLabel(restored.credential.type === "script_api" ? "脚本 API 令牌（仅显示一次）" : "设备鉴权密钥（仅显示一次）");
       setOneTimeSecret(restored.credential.secret);
+      setOneTimeSecretClient(device.client_type);
       await loadAll(adminToken, "设备已恢复，旧凭据仍然失效");
     } catch (error) {
       setNotice(`恢复失败：${error instanceof Error ? error.message : "unknown_error"}`);
@@ -578,6 +626,16 @@ export default function App() {
   function openPurgeDialog(device: Device) {
     setPurgeTarget(device);
     setPurgeConfirmation("");
+  }
+
+  function downloadIosConfiguration(): void {
+    if (!oneTimeSecret || oneTimeSecretClient !== "ios_webmessage") return;
+    try {
+      downloadWebMessageConfiguration(runtimeInfo?.public_base_url || window.location.origin, oneTimeSecret);
+      setNotice("配置已在本机生成，含设备 Token；请安全传到手机，勿分享或上传 GitHub");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "配置下载失败");
+    }
   }
 
   function closePurgeDialog() {
@@ -1009,7 +1067,9 @@ export default function App() {
               <div>
                 <strong>{oneTimeSecretLabel}</strong>
                 <code>{oneTimeSecret}</code>
+                {oneTimeSecretClient === "ios_webmessage" && <p className="credential-help">手机只需平台地址和本设备 Token；配置文件含凭据，请妥善保管。仅安装插件不会自动启用。</p>}
               </div>
+              {oneTimeSecretClient === "ios_webmessage" && <button className="secondary-button" onClick={downloadIosConfiguration}>下载 WebMessage 配置</button>}
               <button className="icon-button" onClick={() => void navigator.clipboard?.writeText(oneTimeSecret)} title="复制凭据" aria-label="复制凭据">
                 <Copy size={18} />
               </button>
@@ -1084,7 +1144,7 @@ export default function App() {
                 <code className="api-contract-header">Authorization: Bearer {apiClientToken ?? "&lt;脚本 API 令牌&gt;"}</code>
                 <code className="api-contract-header">POST JSON: {'{"phone_number":"+8613800138000","sender":"1069","keyword":"验证码"}'}</code>
                 <p className="api-contract-example">
-                  合宙 724 等外部脚本优先连接 WebSocket 等待推送；服务端只推送订阅手机号的新取码事件，不发送短信正文。脚本 API 令牌只用于 WebSocket 鉴权和断线后的 HTTP Claim 补取；正常连接不轮询接口。没有新码时 Claim 返回 404，不会回退到旧的已领取或已过期记录。
+                  合宙 724 等外部脚本优先连接 WebSocket 等待推送；服务端只推送订阅手机号的新取码事件，不发送短信正文。WS 成功投递后平台自动消耗，无需回调，也不要再用 Claim 确认同一码。脚本 API 令牌只用于 WebSocket 鉴权和断线后的 HTTP Claim 补取；没有新码时 Claim 返回 404，不会返回已领取或已过期记录。
                 </p>
               </div>
               <ReleaseHistoryPanel releases={releaseHistory} />
@@ -1285,7 +1345,10 @@ export default function App() {
                     <td>{message.sender}</td>
                     <td className="message-body">{message.body ?? "已按保留策略清理"}</td>
                     <td className="message-statuses">
-                      <StatusBadge status={message.otp_status === "claimed" ? "claimed" : message.read_at ? "read" : "unread"} />
+                      {/* 取码状态与阅读状态是两个独立维度。旧实现把两者合并进一个
+                          徽章，“取码可用”的消息只因未读就显示成“未读”，被误读成取码失效。 */}
+                      {message.otp_status ? <CodeStatusBadge status={message.otp_status} /> : null}
+                      <StatusBadge status={message.read_at ? "read" : "unread"} />
                     </td>
                     <td className="row-actions">
                       {message.receiving_identity_status !== "resolved" && (
@@ -1308,12 +1371,22 @@ export default function App() {
 
           {activeTab === "codes" && (
             <section aria-labelledby="codes-title">
-              <div className="section-heading"><div><h2 id="codes-title">取码记录</h2><span className="section-count">{codes.length} 条记录</span></div></div>
-              <DataTable headers={["状态", "过期时间", "取码记录 ID", "来源消息 ID"]} empty="暂无取码记录">
+              <div className="section-heading"><div><h2 id="codes-title">取码记录</h2><span className="section-count">{codes.length} 条记录，{availableCodes} 条待领取</span></div></div>
+              <p className="section-note">
+                WebSocket 成功投递或 HTTP Claim 成功后，平台自动标记“已领取（已消耗）”，无需脚本回调。同一条验证码只交付一个领取端；没有匹配订阅或发送失败不记为已领取。列表每 2 秒自动同步。“已领取”仅表示平台已交付，与短信已读、第三方提交结果无关。
+              </p>
+              <DataTable headers={["状态", "来源短信", "过期时间", "取码记录 ID", "来源消息 ID"]} empty="暂无取码记录">
                 {codes.map((code) => (
                   <tr key={code.id}>
-                    <td><StatusBadge status={code.status} /></td>
-                    <td>{formatTime(code.expires_at)}</td>
+                    <td><CodeStatusBadge status={code.status} /></td>
+                    <td>
+                      <div>{code.sender ?? "—"}</div>
+                      <small className="muted">{code.body_preview ? `${code.body_preview}${code.body_preview.length >= 40 ? "…" : ""}` : "—"}</small>
+                    </td>
+                    <td>
+                      <div>{formatTime(code.expires_at)}</div>
+                      {code.claimed_at ? <small className="muted">领取于 {formatTime(code.claimed_at)}</small> : null}
+                    </td>
                     <td><code>{code.id}</code></td>
                     <td><code>{code.message_id}</code></td>
                   </tr>
@@ -1528,6 +1601,17 @@ function Stat({ label, value, tone }: { label: string; value: number; tone: "gre
   return <article className={`stat ${tone}`}><span>{label}</span><strong>{value}</strong></article>;
 }
 
+/** 取码交付状态与短信阅读状态相互独立。 */
+function CodeStatusBadge({ status }: { status: "available" | "delivering" | "claimed" | "expired" }) {
+  const labels: Record<string, string> = {
+    available: "待领取",
+    delivering: "投递中",
+    claimed: "已领取（已消耗）",
+    expired: "已过期",
+  };
+  return <span className={`status-badge ${status}`}>{labels[status] ?? status}</span>;
+}
+
 function StatusBadge({ status }: { status: string }) {
   const labels: Record<string, string> = {
     active: "启用",
@@ -1559,7 +1643,7 @@ function DataTable({ headers, empty, children }: { headers: string[]; empty: str
 }
 
 function DeviceTutorial({ onClose, releases }: { onClose: () => void; releases: ReleaseEntry[] }) {
-  const [tutorialTab, setTutorialTab] = useState<"androidApp" | "androidRoot" | "ios" | "iosVe" | "air724">("androidApp");
+  const [tutorialTab, setTutorialTab] = useState<"androidApp" | "androidRoot" | "ios" | "iosWebMessage" | "iosVe" | "air724">("androidApp");
   const latestAndroid = latestRelease(releases, "android");
   const latestRoot = latestRelease(releases, "root");
   return (
@@ -1568,7 +1652,7 @@ function DeviceTutorial({ onClose, releases }: { onClose: () => void; releases: 
         <div className="section-heading compact">
           <div>
             <h2 id="device-tutorial-title">设备接入演示教程</h2>
-            <span className="section-count">Android 应用、Root 模块、iPhone 快捷指令、iOS Ve 通知 Hook 与合宙 724 取码</span>
+            <span className="section-count">Android、iOS 12 WebMessage、快捷指令、Ve 与合宙 724 接入</span>
           </div>
           <button className="icon-button" onClick={onClose} title="关闭教程" aria-label="关闭设备教程窗口"><X size={18} /></button>
         </div>
@@ -1576,10 +1660,11 @@ function DeviceTutorial({ onClose, releases }: { onClose: () => void; releases: 
           <button role="tab" aria-selected={tutorialTab === "androidApp"} className={tutorialTab === "androidApp" ? "tutorial-tab active" : "tutorial-tab"} onClick={() => setTutorialTab("androidApp")}><Smartphone size={16} /> Android 应用</button>
           <button role="tab" aria-selected={tutorialTab === "androidRoot"} className={tutorialTab === "androidRoot" ? "tutorial-tab active" : "tutorial-tab"} onClick={() => setTutorialTab("androidRoot")}><Smartphone size={16} /> Android Root 模块</button>
           <button role="tab" aria-selected={tutorialTab === "ios"} className={tutorialTab === "ios" ? "tutorial-tab active" : "tutorial-tab"} onClick={() => setTutorialTab("ios")}><Smartphone size={16} /> iPhone 快捷指令</button>
+          <button role="tab" aria-selected={tutorialTab === "iosWebMessage"} className={tutorialTab === "iosWebMessage" ? "tutorial-tab active" : "tutorial-tab"} onClick={() => setTutorialTab("iosWebMessage")}><ShieldCheck size={16} /> iOS 12 WebMessage</button>
           <button role="tab" aria-selected={tutorialTab === "iosVe"} className={tutorialTab === "iosVe" ? "tutorial-tab active" : "tutorial-tab"} onClick={() => setTutorialTab("iosVe")}><ShieldCheck size={16} /> iOS Ve 通知 Hook</button>
           <button role="tab" aria-selected={tutorialTab === "air724"} className={tutorialTab === "air724" ? "tutorial-tab active" : "tutorial-tab"} onClick={() => setTutorialTab("air724")}><Radio size={16} /> 合宙 724 取码</button>
         </div>
-        {tutorialTab === "androidApp" ? <AndroidAppTutorial latest={latestAndroid} /> : tutorialTab === "androidRoot" ? <AndroidRootTutorial latest={latestRoot} /> : tutorialTab === "ios" ? <IosTutorial /> : tutorialTab === "iosVe" ? <IosVeTutorial /> : <Air724Tutorial />}
+        {tutorialTab === "androidApp" ? <AndroidAppTutorial latest={latestAndroid} /> : tutorialTab === "androidRoot" ? <AndroidRootTutorial latest={latestRoot} /> : tutorialTab === "ios" ? <IosTutorial /> : tutorialTab === "iosWebMessage" ? <IosWebMessageTutorial /> : tutorialTab === "iosVe" ? <IosVeTutorial /> : <Air724Tutorial />}
         <div className="modal-actions"><button className="secondary-button" onClick={onClose}>关闭</button></div>
       </section>
     </div>
@@ -1590,6 +1675,7 @@ function ApiTutorial() {
   return (
     <div className="tutorial-content">
       <p className="tutorial-lead">脚本取码只用两个接口：WebSocket 负责实时推送新验证码，HTTP Claim 只在断线重连后补取一次。两者共用同一个脚本 API 令牌。</p>
+      <p className="tutorial-result">平台 1.1.2 起，WS 发送成功即自动标记已领取并消耗；HTTP Claim 成功同样消耗。无需 ACK、回调或第三方提交结果，同一码只交付一个领取端。收到 WS 验证码后直接使用，不要再 Claim 确认。</p>
       <div className="tutorial-warning">脚本 API 令牌只用于取码，不能填进手机应用或 Root 模块（设备上报用的是设备鉴权密钥）。手机号按中国大陆 11 位填写即可，平台内部统一保存为 <code>+86</code> 开头的 E.164 形式。</div>
       <section className="tutorial-section" aria-labelledby="api-ws-title">
         <h3 id="api-ws-title">1. WebSocket 实时取码</h3>
@@ -1598,9 +1684,11 @@ function ApiTutorial() {
           <li><strong>鉴权帧</strong>：连接建立后 10 秒内发送，服务端回 <code>{"{"}"type":"auth_ok"{"}"}</code>。</li>
           <li><strong>订阅帧</strong>：鉴权成功后 10 秒内发送，服务端回 <code>subscribed</code> 并带上规范化后的手机号。</li>
           <li><strong>等待推送</strong>：平台收到新短信并解析出验证码后立即推送；一条连接只允许一个订阅。</li>
+          <li><strong>自动消耗</strong>：同一码只选一个匹配订阅；发送失败或没有匹配订阅不算领取，原有效期不延长。</li>
           <li><strong>保活</strong>：空闲 3 分钟会被关闭，期间发 <code>{"{"}"type":"ping"{"}"}</code> 可续期，服务端回 <code>pong</code>。</li>
         </ol>
       </section>
+      <p className="tutorial-note">这里的“已领取”表示服务器完成发送，不代表脚本已完成业务处理。无应用层 ACK 时，异常断网存在送达不确定窗口；第三方提交成功与否不回写取码状态。崩溃中断的“投递中”记录不自动重发，到原有效期后清理。</p>
       <pre className="tutorial-code"><code>{[
           '// 1. 鉴权帧',
           '{"type":"auth","token":"srh_api_你的令牌"}',
@@ -1687,7 +1775,7 @@ function Air724Tutorial() {
   return (
     <div className="tutorial-content">
       <p className="tutorial-lead">合宙 Air724 支持两个独立脚本：WebSocket 取码，或 MQTT 短信上报。两者不要用同一个设备记录混配。</p>
-      <div className="tutorial-warning">正常流程使用 WebSocket 长连接等待新验证码；只有断线重连后才调用一次 HTTP Claim 补取，避免重复轮询和旧记录误取。</div>
+      <div className="tutorial-warning">正常流程使用 WebSocket 等待新验证码，平台成功投递后自动消耗，不需要脚本回调。只有断线重连后才调用一次 HTTP Claim 补取；不能用 Claim 再次确认刚收到的同一码。</div>
       <section className="tutorial-section" aria-labelledby="air724-download-title">
         <h3 id="air724-download-title">1. 下载脚本</h3>
         <ol>
@@ -1869,9 +1957,144 @@ function AndroidRootTutorial({ latest }: { latest: ReleaseEntry | null }) {
   );
 }
 
+function IosWebMessageTutorial() {
+  const [downloadQr, setDownloadQr] = useState("");
+  useEffect(() => {
+    let active = true;
+    QRCode.toDataURL(window.location.origin + WEBMESSAGE_DEB_PATH, {
+      width: 220, margin: 1, errorCorrectionLevel: "M",
+    }).then((value) => {
+      if (active) setDownloadQr(value);
+    }).catch(() => {
+      if (active) setDownloadQr("");
+    });
+    return () => { active = false; };
+  }, []);
+
+  return (
+    <div className="tutorial-content">
+      <p className="tutorial-lead">适用于 iPhone 6 / iOS 12 / Chimera rootful 越狱。官方 WebMessage 提供新短信事件，本伴生插件通过 HTTPS 主动上报，不需要电脑常开、同一 Wi-Fi、隧道或 WebSocket 客户端。</p>
+      <div className="tutorial-warning"><strong>预编译 deb，非源码包。</strong>旧版已在 iPhone 6 / iOS 12.5.8 / Chimera 核对安装、配置及收到新短信；0.1.1 新增默认 90 秒与手动配置。安装包检查不等于断网边界已真机验收；上游对 iOS 12 未充分测试，不要把 rootful 包安装到 rootless / RootHide。</div>
+      <div className="tutorial-download-panel">
+        <div>
+          <span className="tutorial-badge">iOS 12 · rootful · 0.1.1 · 默认 90 秒</span>
+          <h3>SMS Relay for WebMessage</h3>
+          <p>仅含伴生插件和说明；官方 WebMessage 及越狱依赖由 Sileo 安装。首次安装默认关闭，不读取历史短信。</p>
+          <a className="tutorial-download" href={WEBMESSAGE_DEB_PATH} download>下载 WebMessage 伴生插件 .deb</a>
+          <p><a href="/assets/downloads/webmessage-relay-README.md" download>下载完整安装说明</a></p>
+        </div>
+        <div className="tutorial-qr-panel">
+          {downloadQr ? <img className="tutorial-qr" src={downloadQr} alt="WebMessage deb 下载二维码" /> : <div className="tutorial-qr-placeholder">二维码生成中</div>}
+          <span>只包含安装包链接<br />不包含 Token 或配置</span>
+        </div>
+      </div>
+      <p className="tutorial-note">扫码手机必须能访问当前后台地址；localhost / 127.0.0.1 是电脑本机地址，不能给手机扫码使用。二维码用于下载，不会自动配置。</p>
+      <p className="tutorial-result">要从旧版固定 180 秒改为默认 90 秒，请直接安装 0.1.1 deb 升级伴生插件；保留现有配置、Token 和手机号，不卸载官方 WebMessage。平台 1.1.3 更新下载与教程，但升级服务器不会自动升级手机。已有接收接口和 10 分钟取码规则不变。</p>
+      <section className="tutorial-section" aria-labelledby="webmessage-files-title">
+        <h3 id="webmessage-files-title">先分清两个文件：安装包与配置</h3>
+        <div className="tutorial-file-grid">
+          <article className="tutorial-file-card">
+            <span className="tutorial-badge">第 1 步 · 安装程序</span>
+            <h4>.deb 是插件安装包</h4>
+            <p>来源：上方“下载 WebMessage 伴生插件 .deb”或公开下载二维码。</p>
+            <p>操作：Filza 打开后点击“安装”。仅安装它还没有填写你的平台地址和凭据。</p>
+          </article>
+          <article className="tutorial-file-card">
+            <span className="tutorial-badge">第 2 步 · 连接你的平台</span>
+            <h4>.plist 是平台连接配置</h4>
+            <p>来源：添加 iOS WebMessage 设备后，在一次性凭据区点击“下载 WebMessage 配置”。</p>
+            <p>操作：用 Filza 复制到下面的 Preferences 目录，设置权限；不是点击安装，也不是在系统设置中安装描述文件。</p>
+          </article>
+        </div>
+        <p className="tutorial-note"><strong>一句话：</strong>先安装 deb，再放入 plist。二维码只下载公开 deb，含设备 Token 的 plist 必须从你自己的后台下载并私下传到手机。</p>
+      </section>
+      <section className="tutorial-section">
+        <h3>1. 先准备官方依赖</h3>
+        <ol>
+          <li>Sileo 添加 <a href="https://sgtaziz.github.io/repo" target="_blank" rel="noreferrer">WebMessage 官方源</a>，安装 WebMessage 0.6.2，让 Sileo 处理依赖。</li>
+          <li>在“设置 → WebMessage”设置独立的非空访问密码。官方进程仍监听 8180；不要填平台 Token，不要把 8180 映射到公网。</li>
+          <li>官方 WebMessage 和伴生插件都没有独立桌面 App 图标；官方入口是“设置 → WebMessage”，伴生插件在后台运行。</li>
+          <li>官方包若要求注销，按 Sileo 提示完成。伴生包本身只重载 WebMessage，不自动注销或重启手机。</li>
+        </ol>
+      </section>
+      <section className="tutorial-section">
+        <h3>2. 安装伴生插件</h3>
+        <p>手机用 Filza 打开上方 deb 并安装，或通过 OpenSSH 上传后执行：</p>
+        <pre className="tutorial-code"><code>dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.1.1_iphoneos-arm.deb</code></pre>
+        <p className="tutorial-note">deb 是越狱安装包，不是 ipa，不用爱思助手安装。没有 App 图标正常，也不需要启动 SMServer12 或 smsrelay3。</p>
+      </section>
+      <section className="tutorial-section">
+        <h3>3. 下载并导入本机配置</h3>
+        <p>配置会自动填写，准确时机是点击“下载 WebMessage 配置”时，不是安装 deb 时。页面使用平台地址和刚生成的设备凭据，不扫描服务器 IP，也不需要服务器 SSH 账号。</p>
+        <ul>
+          <li><code>Enabled</code>：自动设为 true，启用上报。</li>
+          <li><code>BaseURL</code>：优先使用服务器的 <code>PUBLIC_BASE_URL</code>；未配置或页面尚未取得运行信息时，使用当前浏览器打开后台的协议、域名及端口，不带页面路径。</li>
+          <li><code>Token</code>：自动填写本次新建或轮换的 iOS WebMessage 设备上报凭据，不是脚本取码令牌或官方 WebMessage 的访问密码。</li>
+          <li><code>RetryWindowSeconds</code>：自动填写整数 90，控制手机端上传失败重试的最长时间；以后可用 Filza 单独修改，不用重新生成凭据。</li>
+        </ul>
+        <p className="tutorial-note">请用手机可访问的 HTTPS 域名打开后台，或在服务器正确设置 PUBLIC_BASE_URL 并重建/更新容器，刷新页面后下载。不要把 localhost、127.0.0.1 或 Docker 内部地址导入手机；手机上的回环地址指向手机自身。</p>
+        <ol>
+          <li>后台“设备 → 添加设备 → iOS WebMessage”。不需要 UUID、HMAC、IMEI 或 SIM 鉴权参数。</li>
+          <li>在一次性凭据区点击“下载 WebMessage 配置”，得到 <code>com.smsrelay.webmessage.plist</code>。这就是手动导入的文件，不是 deb；内容已由后台页面填写，不用自己再手写 Token。</li>
+          <li>把这个 plist 私下传到手机（例如用已开启的 Filza Web 服务上传到 Documents）。仅在可信局域网使用文件服务，用完关闭，不映射到公网。</li>
+          <li>无需 SSH 也可配置：在 Filza 复制该文件，进入 <code>/var/mobile/Library/Preferences/</code> 后粘贴，最终文件完整路径必须是：</li>
+        </ol>
+        <pre className="tutorial-code"><code>/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist</code></pre>
+        <ol start={5}>
+          <li>仅在首次配置或确实更换平台地址/凭据时覆盖这个同名文件。若下载后名称带有 (1)、(2) 或 .txt 后缀，请先改回准确文件名；不要复制成子文件夹。</li>
+          <li>打开该文件的属性（不同 Filza 版本入口名称可能不同），设置所有者 root、组 wheel、权限 0600：只勾选所有者“读、写”，其余权限全部关闭。不使用 0777。</li>
+          <li>保存后等一条新短信触发即可，不需要反复安装 deb、注销或重启整机。已经能正常上报的手机跳过本节，不覆盖现有配置。</li>
+          <li>已有 OpenSSH 登录的用户也可用 root 导入，完整命令见上方安装说明。OpenSSH 只是连接服务，不代表自动免密码；plist 不是 SSH 登录文件。</li>
+          <li>新配置包含 Enabled、BaseURL、Token、RetryWindowSeconds。旧三字段配置在 0.1.1 中默认使用 90 秒，无需重填。公网地址必须 HTTPS；私网 IP 可 HTTP 测试，不要填写接口完整路径。</li>
+          <li>配置不必填手机号。当前核对的 WebMessage / Ve 没有现成本机 SIM 号码读取功能，在平台手动绑定即可；不要把含 Token 的配置发给他人或上传 GitHub，安装后清理多余副本。</li>
+        </ol>
+        <div className="tutorial-warning">不要覆盖官方的 <code>com.sgtaziz.webmessage.plist</code>，那是 WebMessage 自身设置；平台连接配置是 <code>com.smsrelay.webmessage.plist</code>。官方 Password、设备上报 Token、脚本取码令牌是三种不同凭据，不能混填。</div>
+        <p className="tutorial-note">下载按钮只在新建或轮换设备凭据后出现。配置丢失且确实需要重新连接时，轮换该设备凭据再下载并导入；轮换会让旧 Token 失效，不要为了查看教程而轮换。</p>
+        <p className="tutorial-note">已下载的 plist 不会自动更新。更换域名或轮换 Token 后需要更新手机配置；只改域名且原 Token 有效时，可私下只改 BaseURL。正常升级平台但地址、凭据未变，不用重新导入配置或重装 deb。</p>
+      </section>
+      <section className="tutorial-section">
+        <h3>4. 手动绑定接收手机号</h3>
+        <ol>
+          <li>打开“设备”，找到这台 iOS WebMessage，进入“设备手机号”；也可在“消息”的对应记录点击卡片图标“设置手机号”。</li>
+          <li>iPhone 6 单卡选择 SIM 1，填自己的接收手机号并保存映射；不是短信发送方号码。手机不用填写 subscription_id。</li>
+          <li>脚本订阅相同手机号，可再用设备 ID / 发件人 / 关键词缩小范围。手动绑定后只修复仍在原有效期内的记录，不复活过期或已消耗验证码。</li>
+        </ol>
+      </section>
+      <section className="tutorial-section">
+        <h3>5. 新短信与默认 90 秒窗口</h3>
+        <ul>
+          <li>只处理启用后实时回调给出的单条入站文本，不扫描、不补发历史，不转发出站或附件。</li>
+          <li>失败只在内存保留 GUID，默认 90 秒，从首次事件起算，包含休眠，重试不续期；成功立即移除，进程重启不恢复。</li>
+          <li>平台取码默认 10 分钟；WS 成功投递或 HTTP Claim 成功自动消耗，无需脚本回调。平台窗口不保证第三方仍接受该码，与手机端的上传重试时间无关。</li>
+          <li>发一条新测试短信，在“消息”页核对接收，再测试取码。本插件没有心跳和远程指令，“离线”仅表示近期没有上报。</li>
+          <li>取码页每 2 秒同步。已领取记录保留作核对，但不会再次发码；短信已读和第三方提交结果不参与领取判断。</li>
+        </ul>
+        <h4>自己修改重试时间（无需重装）</h4>
+        <ol>
+          <li>先确认伴生插件版本为 0.1.1。旧 0.1.0 / 0.1.0-1 的 180 秒写在程序内，只改配置无效。</li>
+          <li>Filza 打开自己的 <code>com.smsrelay.webmessage.plist</code>，在原字典中添加或修改 <code>RetryWindowSeconds</code>，类型选整数，不要选择文本、布尔或浮点。</li>
+          <li>允许整数 1–180：90 秒填 90，1 分钟填 60，3 分钟填 180。缺失、非法值或超出范围回退 90 秒；0 不代表无限重试。</li>
+          <li>只改这个键，保留地址和 Token，保存后保持 root:wheel / 0600。新值从下条新短信起生效，已经排队的短信不续期，过期不复活。</li>
+        </ol>
+        <pre className="tutorial-code"><code>{'<key>RetryWindowSeconds</key>\n<integer>90</integer>'}</code></pre>
+        <p className="tutorial-note">这里只是要加入原配置的片段，不能覆盖整个 plist。改完不需注销、重启手机或更新服务器。安装后无凭据报告在 <code>/var/mobile/Documents/sms-relay-webmessage-status.txt</code>；其中默认值不是自定义配置的实时读数。</p>
+      </section>
+      <section className="tutorial-section" aria-labelledby="webmessage-check-title">
+        <h3 id="webmessage-check-title">6. 按顺序检查，不重复安装</h3>
+        <ol>
+          <li><strong>手机先收到：</strong>用另一台设备发送一条新的普通 SMS。手机“信息”里都没收到时，先查 SIM、信号和运营商，不是转发插件配置能解决的。</li>
+          <li><strong>平台消息出现：</strong>打开“消息”核对来源为 ios_webmessage。手机收到但平台没有时，检查是否仍处于越狱状态、两个插件是否安装、plist 路径/权限、平台地址和设备凭据。</li>
+          <li><strong>取码自动消耗：</strong>手动绑定好接收手机号，现有脚本完成 WS 订阅，再发含验证码的新测试短信；脚本收到后，取码页约 2 秒内显示“已领取（已消耗）”。普通短信不一定生成取码记录。</li>
+        </ol>
+      </section>
+    </div>
+  );
+}
+
 function IosVeTutorial() {
   const downloadPath = "/assets/downloads/ve-tweak-source.zip";
   const [downloadQr, setDownloadQr] = useState("");
+  const [officialQrs, setOfficialQrs] = useState<string[]>([]);
   useEffect(() => {
     let active = true;
     QRCode.toDataURL(`${window.location.origin}${downloadPath}`, {
@@ -1885,11 +2108,74 @@ function IosVeTutorial() {
     });
     return () => { active = false; };
   }, []);
+  useEffect(() => {
+    let active = true;
+    Promise.all(VE_OFFICIAL_DOWNLOADS.map((entry) => QRCode.toDataURL(entry.url, {
+      width: 220, margin: 1, errorCorrectionLevel: "M",
+    }))).then((values) => {
+      if (active) setOfficialQrs(values);
+    }).catch(() => {
+      if (active) setOfficialQrs([]);
+    });
+    return () => { active = false; };
+  }, []);
 
   return (
     <div className="tutorial-content">
-      <p className="tutorial-lead">Ve 通知 Hook 适合已越狱、愿意自行编译的 iPhone。设备收到短信后，由 Ve 捕获系统通知并交给独立短信中转客户端，不读取“信息”数据库，也不上传附件。</p>
-      <div className="tutorial-warning">这里提供的是 <strong>GPL-3.0 源码集成包，不是预编译 deb</strong>。必须使用与越狱类型匹配的 Theos 工具链编译安装；当前源码固定适配 <strong>WingCH/Ve 2.3.4</strong>，不要直接套用到未审查的新版本。</div>
+      <p className="tutorial-lead">WingCH/Ve（VE Enhanced）是越狱通知记录与转发插件。下面分别提供官方 deb 的下载/安装步骤，以及本平台 SMS Relay 对接的源码构建步骤，两条路线不要混用。</p>
+      <div className="tutorial-warning">适用边界：iOS 14+ 的标准 rootless 或 RootHide / Relaxin；不适用于 iPhone 6 / iOS 12 / Chimera。当前这台 iPhone 请继续使用“iOS 12 WebMessage”，不为本教程换装 Ve。</div>
+      <section className="tutorial-section" aria-labelledby="ios-ve-routes-title">
+        <h3 id="ios-ve-routes-title">先选用途：官方功能与平台对接不是一回事</h3>
+        <div className="tutorial-file-grid">
+          <article className="tutorial-file-card">
+            <span className="tutorial-badge">路线 A · 现成官方安装包</span>
+            <h4>使用官方通知记录 / Bark</h4>
+            <p>下面的官方 2.3.4 deb 可在匹配的越狱环境中安装。官方 deb 不含本平台的 SMS Relay 通道；Bark 地址或 API Key 也不是短信平台的设备凭据。</p>
+          </article>
+          <article className="tutorial-file-card">
+            <span className="tutorial-badge">路线 B · 接入 SMS Relay Hub</span>
+            <h4>需要带本平台补丁的构建</h4>
+            <p>本平台当前提供 GPL-3.0 源码集成包，不是预编译 deb。它固定适配 Ve 2.3.4 源码；不能只给官方包导入本平台 plist 就认为接入成功。</p>
+          </article>
+        </div>
+        <p className="tutorial-note">2026-11-18 已核对全部 Releases 页面与 2.3.4 Assets：2.3.4 标为 Pre-release，但确实提供两个可下载的官方 deb，不是只有源码。GitHub 的 latest 只返回非预发布 2.2，不能据此忽略 2.3.4。暂无本平台 Ve 集成版的真机验收 deb，不将官方包冒充集成版。</p>
+        <p><a href="/assets/downloads/ve-relay-README.md" download>下载 Ve 完整安装与对接说明</a></p>
+      </section>
+      <section className="tutorial-section" aria-labelledby="ios-ve-official-title">
+        <h3 id="ios-ve-official-title">路线 A：下载并安装官方 Ve</h3>
+        <p>按越狱环境选择，不按手机 CPU 是否叫 arm64e 猜包。手机终端中的 <code>dpkg --print-architecture</code> 和官方说明应一致；不确定时先停下核对，禁止用 --force-architecture 强装。</p>
+        {VE_OFFICIAL_DOWNLOADS.map((entry, index) => (
+          <div className="tutorial-download-panel" key={entry.architecture}>
+            <div>
+              <span className="tutorial-badge">官方 {VE_OFFICIAL_VERSION} · Pre-release · {entry.label}</span>
+              <h4>{entry.architecture}</h4>
+              <p>官方原包，{(entry.bytes / 1024).toFixed(1)} KiB；仅适用于对应越狱环境，不代表已通过所有物理机测试。</p>
+              <a className="tutorial-download" href={entry.url} target="_blank" rel="noreferrer">下载官方 Ve {VE_OFFICIAL_VERSION} · {entry.label} .deb</a>
+              <details><summary>SHA-256 校验值</summary><code>{entry.sha256}</code></details>
+            </div>
+            <div className="tutorial-qr-panel">
+              {officialQrs[index] ? <img className="tutorial-qr" src={officialQrs[index]} alt={"官方 Ve " + entry.label + " deb 下载二维码"} /> : <div className="tutorial-qr-placeholder">可直接使用下载链接</div>}
+              <span>跳转 GitHub 官方 deb<br />不含平台配置或凭据</span>
+            </div>
+          </div>
+        ))}
+        <p className="tutorial-note">直链打不开或想核对新版本时，打开 <a href={VE_OFFICIAL_RELEASE_URL} target="_blank" rel="noreferrer">官方 2.3.4 发布说明与 Assets</a> 或 <a href="https://github.com/WingCH/Ve/releases" target="_blank" rel="noreferrer">全部官方发布（含预发布）</a>。选择 Assets 下的 .deb，不是 Source code.zip / tar.gz；二维码仅帮助下载，不自动安装。</p>
+        <details>
+          <summary>2.2 之后的新功能及使用提醒</summary>
+          <ul>
+            <li>2.2.3 修复 Respring 后通知重复转发；2.3.0 增加可选 AI 分类、观察/过滤和人工修正；2.3.3 改善通知列表背景加载与 API 数据分页。</li>
+            <li>2.3.4 保存完整 API 原文并补充诈骗/钓鱼判断规则；观察模式仍转发，过滤模式可能拦截。若只想忠实转发短信，不要无意启用 AI 过滤。</li>
+            <li>完整 API 原文可能包含凭据和明文正文，不要直接截图或分享导出。官方提供 BUILD-INFO / RUNTIME-VERIFICATION，但声明的指定 RootHide vphone 测试不等于本平台集成版或所有物理机均通过。</li>
+          </ul>
+        </details>
+        <ol>
+          <li>在支持的手机上下载匹配的 deb，选择“在 Filza 中打开”并安装；也可交给支持导入本地 deb 的 Sileo / Zebra。爱思助手的 IPA 安装入口不适用于 deb。</li>
+          <li>通过已有软件源让包管理器安装 mobilesubstrate 兼容框架、PreferenceLoader 等声明依赖。缺依赖先解决依赖，不强制忽略。</li>
+          <li>按包管理器提示 Respring（注销 / 重启用户空间界面），不是整机重启。官方入口为“设置 → VE Enhanced”，没有独立桌面图标不等于未安装。</li>
+          <li>只用官方功能时，在 VE Enhanced 设置通知记录 / Bark 转发；Bark 使用自己的 API Key。若目的就是本短信平台，则还需要路线 B 的集成构建，不能把平台 Token 填进 Bark。</li>
+        </ol>
+      </section>
+      <h3>路线 B：接入本短信平台（开发者构建）</h3>
       <div className="tutorial-download-panel">
         <div>
           <span className="tutorial-badge">源码包</span>
@@ -1909,7 +2195,8 @@ function IosVeTutorial() {
         <ol>
           <li>iPhone 已越狱，并能使用 Sileo、Zebra 或 Filza；系统必须支持当前 Ve 版本的注入方式。</li>
           <li>标准 rootless 越狱使用上游 Theos；RootHide / Relaxin 使用 <code>roothide/theos</code>，两种包不能混装。</li>
-          <li>准备 SSH/NewTerm、<code>git</code>、<code>make</code>、<code>ldid</code> 和可用的签名环境。不会编译时请继续使用“iPhone 快捷指令”，不要从不信任的第三方安装来路不明的 deb。</li>
+          <li>准备 SSH/NewTerm、<code>git</code>、<code>make</code>、<code>ldid</code> 和可用的签名环境。iOS 12 没有“信息”自动化，不能改用快捷指令自动转发；本机应使用 WebMessage。新系统是否能无确认自动运行以系统设置为准。</li>
+          <li>当前上游没有自动查询本机 SIM 手机号的接入；如需按号码取码，在平台给设备手动绑定，不要求手机自动读取。</li>
         </ol>
         <p className="tutorial-note">上游基准：<a href="https://github.com/WingCH/Ve" target="_blank" rel="noreferrer">WingCH/Ve</a>，版本 <code>2.3.4</code>，提交 <code>a69204defc3e7fb6b14638f32dc8225807655aa9</code>，许可证 GPL-3.0。</p>
       </section>
@@ -1919,24 +2206,27 @@ function IosVeTutorial() {
         <ol>
           <li>进入“设备”页，点击“添加设备”，客户端选择“<strong>iOS Ve</strong>”，鉴权方式应为 HMAC。</li>
           <li>复制只显示一次的 Device UUID 和 HMAC 密钥。不要把这两个值发到群聊、截图或公共仓库。</li>
-          <li>服务器根地址必须使用 <code>https://</code>，例如 <code>https://relay.example.com</code>。Ve 客户端不接受公网 HTTP，也不接受 URL 中带账号、查询参数或片段。</li>
+          <li>服务器根地址必须是手机可访问的 HTTPS 根地址，不带接口路径。Ve 客户端不接受 HTTP，也不接受 URL 中带账号、查询参数或片段。</li>
+          <li>Ve 配置目前需手动填写，不是 WebMessage 的“下载配置”按钮。不要复用 WebMessage 的 Token 或 plist，也不要把脚本取码令牌当成设备 HMAC 密钥。</li>
         </ol>
       </section>
 
       <section className="tutorial-section" aria-labelledby="ios-ve-build-title">
         <h3 id="ios-ve-build-title">3. 合并补丁并编译 Ve</h3>
         <ol>
-          <li>先下载上方源码包并解压。以下命令中的源码目录请替换为实际路径。</li>
-          <li>克隆 Ve 后切换到已审查的固定提交，再复制两个客户端文件并应用补丁。</li>
+          <li>先下载上方源码包并解压，在装好对应 Theos 工具链的构建机上，进入含 SMSRelayClient.m 的源码目录。以下是构建命令，不是在当前 iPhone 6 或服务器更新终端执行。</li>
+          <li>从该目录克隆 Ve 到子目录，切换到已审查的固定提交，再复制两个客户端文件并应用补丁。官方 2.3.4 deb 是二进制成品，不能直接打这个源码补丁。</li>
         </ol>
         <pre className="tutorial-code"><code>{[
-          'git clone https://github.com/WingCH/Ve.git',
-          'cd Ve',
+          'RELAY_SRC="$(pwd)"',
+          'test -f "$RELAY_SRC/SMSRelayClient.m" || exit 1',
+          'git clone https://github.com/WingCH/Ve.git ve-upstream',
+          'cd ve-upstream',
           'git checkout a69204defc3e7fb6b14638f32dc8225807655aa9',
           '',
-          'RELAY_SRC=/path/to/ve-tweak-source',
           'cp "$RELAY_SRC/SMSRelayClient.h" Manager/',
           'cp "$RELAY_SRC/SMSRelayClient.m" Manager/',
+          'git apply --check "$RELAY_SRC/patches/ve-core-2.3.4-sms-relay.patch"',
           'git apply "$RELAY_SRC/patches/ve-core-2.3.4-sms-relay.patch"',
           'git diff --check',
         ].join("\n")}</code></pre>
@@ -1954,20 +2244,20 @@ function IosVeTutorial() {
 
       <section className="tutorial-section" aria-labelledby="ios-ve-config-title">
         <h3 id="ios-ve-config-title">4. 写入中转配置</h3>
-        <p className="tutorial-note">配置与 Ve 自身偏好分离，路径固定为 <code>/var/mobile/Library/Preferences/com.smsrelay.ve.plist</code>。先用 Filza 或 NewTerm 创建文件，再把占位内容替换为后台生成的 HTTPS 地址、UUID 和 HMAC 密钥。</p>
+        <p className="tutorial-note">仅在带本平台补丁的构建安装完成后配置。路径固定为 <code>/var/mobile/Library/Preferences/com.smsrelay.ve.plist</code>，与官方偏好及 WebMessage 配置不同。下方是默认关闭的空模板，不是可直接连接的成品；用 Filza 的 plist 编辑器填写真实平台 HTTPS 根地址、该 Ve 设备的 UUID 和 HMAC 密钥，再将 Enabled 改为 true。</p>
         <pre className="tutorial-code"><code>{[
           '<?xml version="1.0" encoding="UTF-8"?>',
           '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
           '<plist version="1.0">',
           '<dict>',
           '    <key>Enabled</key>',
-          '    <true/>',
+          '    <false/>',
           '    <key>BaseURL</key>',
-          '    <string>https://relay.example.com</string>',
+          '    <string></string>',
           '    <key>DeviceID</key>',
-          '    <string>后台设备UUID</string>',
+          '    <string></string>',
           '    <key>HMACSecret</key>',
-          '    <string>后台HMAC密钥</string>',
+          '    <string></string>',
           '</dict>',
           '</plist>',
         ].join("\n")}</code></pre>
@@ -1977,6 +2267,7 @@ function IosVeTutorial() {
           '# 修改后 Respring，让 SpringBoard 重新加载 Hook',
         ].join("\n")}</code></pre>
         <p className="tutorial-note">必须同时修正所有者与权限。SMSRelayClient 只接受由 SpringBoard 有效用户拥有、且组和其他用户没有任何权限的普通文件。</p>
+        <p className="tutorial-note">Filza 中所有者与组均选 mobile，权限 0600，只给所有者读写。不要照抄 WebMessage 的 root:wheel；也不要手写 RootHide 的随机 jbroot 路径。密钥是解码后 32 字节的 base64url，复制后台原值即可，不用自己生成。</p>
         <div className="tutorial-warning">密钥必须保持私密。不要开启 Ve 的“完整 API 捕获”来排查中转问题：该功能可能保存请求头、Token 和明文正文。</div>
       </section>
 
@@ -1991,6 +2282,8 @@ function IosVeTutorial() {
           <li>补丁或编译失败时回到固定提交和对应工具链，不要混用 rootless 与 RootHide 包。</li>
         </ol>
         <p className="tutorial-result">隐私边界：客户端只处理短信通知的发送方、正文和通知时间；不上传附件，不查询“信息”数据库，不记录密钥、签名或短信正文。</p>
+        <p className="tutorial-note">这不是短信数据库读取器：通知未产生，或通知正文被系统隐藏或截断时，不能承诺读到完整短信。Ve 不使用 WebMessage 的 RetryWindowSeconds，也没有本次 90 秒队列功能。平台提取验证码后的默认 10 分钟与 WS 自动消耗逻辑仍相同。</p>
+        <p className="tutorial-warning">当前本平台 Ve 对接仅完成源码与补丁层核验，尚未完成兼容真机的构建安装和新短信端到端验收；官方 Release 的测试声明不等于本平台补丁已验收。没有匹配工具链或设备时，不要把安装官方包当成对接完成。</p>
       </section>
     </div>
   );
@@ -2000,6 +2293,7 @@ function IosTutorial() {
 
   return (
     <div className="tutorial-content">
+      <div className="tutorial-warning">iOS 12 没有“自动化 / 信息触发器”，这条路线不能用于 iPhone 6 / iOS 12 的自动转发；请使用“iOS 12 WebMessage”。较新系统也要核对是否支持无确认执行，不同版本能力不同。</div>
       <div className="tutorial-tabs tutorial-flow-tabs" role="tablist" aria-label="快捷指令配置方式">
         <button role="tab" aria-selected={iosFlow === "import"} className={iosFlow === "import" ? "tutorial-tab active" : "tutorial-tab"} onClick={() => setIosFlow("import")}>导入现成快捷指令</button>
         <button role="tab" aria-selected={iosFlow === "manual"} className={iosFlow === "manual" ? "tutorial-tab active" : "tutorial-tab"} onClick={() => setIosFlow("manual")}>手动创建快捷指令</button>

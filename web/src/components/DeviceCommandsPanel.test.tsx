@@ -158,8 +158,8 @@ test("过期指令显示明确状态且不再自动轮询", async () => {
         completed_at: "2026-09-12T02:10:00+00:00",
       },
     ]);
-    render(<DeviceCommandsPanel token="admin" devices={devices} />);
-    await vi.waitFor(() => expect(screen.getByText(/已过期（设备未领取或未回传）/)).toBeInTheDocument());
+    await act(async () => { render(<DeviceCommandsPanel token="admin" devices={devices} />); });
+    expect(screen.getByText(/已过期（设备未领取或未回传）/)).toBeInTheDocument();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5100);
     });
@@ -176,8 +176,8 @@ test("存在未完成指令时自动轮询刷新结果", async () => {
     mocks.listDeviceCommands.mockResolvedValue([
       { ...completedCommand, id: "command-pending", status: "pending" as const, result: null, completed_at: null },
     ]);
-    render(<DeviceCommandsPanel token="admin" devices={devices} />);
-    await vi.waitFor(() => expect(mocks.listDeviceCommands).toHaveBeenCalledTimes(1));
+    await act(async () => { render(<DeviceCommandsPanel token="admin" devices={devices} />); });
+    expect(mocks.listDeviceCommands).toHaveBeenCalledTimes(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5100);
     });

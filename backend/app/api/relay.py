@@ -319,14 +319,13 @@ async def otp_websocket(websocket: WebSocket) -> None:
             await websocket.send_json({"type": "error", "code": "invalid_subscription", "message": str(exc)})
             await websocket.close(code=1008)
             return
-        await otp_broker.add(websocket, subscription)
-        await websocket.send_json(
-            {
+        await otp_broker.add(
+            websocket, subscription, script_token=token, subscribed_frame={
                 "type": "subscribed",
                 "phone_number": subscription.phone_number,
                 "device_id": subscription.device_id,
                 "server_time": datetime.now(timezone.utc).isoformat(),
-            }
+            },
         )
         while True:
             try:
@@ -1372,6 +1371,77 @@ def build_shortcut_payload(
     }
 
 
+def build_webmessage_payload(message: Any) -> dict[str, Any]:
+    """Convert one real-time WebMessage event into the relay contract.
+
+    The client only sends the upstream message GUID and message fields. Device
+    identity and source are derived from the bearer credential, while the GUID
+    becomes a server-generated idempotency key. No historical database cursor
+    or client-generated authentication headers are accepted here.
+    """
+    if not isinstance(message, dict):
+        raise ValueError("message body must be a JSON object")
+    is_from_me = message.get("is_from_me")
+    if isinstance(is_from_me, bool):
+        outgoing = is_from_me
+    elif isinstance(is_from_me, int) and is_from_me in (0, 1):
+        outgoing = bool(is_from_me)
+    else:
+        raise ValueError("is_from_me must be false for an incoming message")
+    if outgoing:
+        raise ValueError("outgoing messages are not accepted")
+
+    guid = message.get("guid")
+    sender = message.get("sender")
+    body = message.get("body")
+    if not isinstance(guid, str) or not guid.strip() or len(guid.strip()) > 200:
+        raise ValueError("guid must contain 1 to 200 characters")
+    if not isinstance(sender, str) or not sender.strip():
+        raise ValueError("sender must be a non-empty string")
+    if not isinstance(body, str) or not body:
+        raise ValueError("body must be a non-empty string")
+
+    received_at = _parse_shortcut_received_at(message.get("received_at"))
+    if received_at is None:
+        raise ValueError("received_at must include a timezone")
+
+    normalized_guid = guid.strip()
+    service = message.get("service")
+    if service is not None and (not isinstance(service, str) or len(service) > 32):
+        raise ValueError("service must be a string no longer than 32 characters")
+    client_version = message.get("client_version")
+    if client_version is not None and (
+        not isinstance(client_version, str) or len(client_version) > 80
+    ):
+        raise ValueError("client_version must be a string no longer than 80 characters")
+
+    metadata: dict[str, Any] = {
+        "ingest_mode": "webmessage_http",
+        "message_date": received_at.isoformat(),
+        "message_date_source": "device",
+        # A one-way marker is enough for diagnostics; keep the raw iMessage GUID
+        # out of the encrypted metadata and administrator responses.
+        "upstream_guid_sha256": hashlib.sha256(normalized_guid.encode()).hexdigest(),
+    }
+    if isinstance(service, str) and service:
+        metadata["service"] = service
+    if isinstance(client_version, str) and client_version:
+        metadata["client_version"] = client_version
+
+    return {
+        "schema_version": 1,
+        "client_message_id": (
+            "ios-webmessage-v1:"
+            + hashlib.sha256(normalized_guid.encode()).hexdigest()
+        ),
+        "received_at": received_at.isoformat(),
+        "sender": sender.strip(),
+        "body": body,
+        "source": "ios_webmessage",
+        "metadata": metadata,
+    }
+
+
 async def read_ingest_body(request: Request) -> bytes:
     content_length = request.headers.get("content-length")
     if content_length is not None:
@@ -1619,6 +1689,57 @@ async def ingest_shortcut(
     )
 
 
+@router.post("/ingest/webmessage")
+async def ingest_webmessage(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    raw = await read_ingest_body(request)
+    try:
+        payload = validate_ingest_payload(build_webmessage_payload(json.loads(raw)))
+        canonical_raw = json.dumps(
+            {**payload, "received_at": payload["received_at"].isoformat()},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode()
+        message, duplicate = store.ingest(
+            raw_body=canonical_raw,
+            authorization=authorization,
+            device_id=None,
+            timestamp=None,
+            nonce=None,
+            signature=None,
+            idempotency_key=payload["client_message_id"],
+            payload=payload,
+            request_hash=hashlib.sha256(canonical_raw).hexdigest(),
+            source_address=_client_ip(request),
+        )
+    except InvalidDeviceCredential as exc:
+        raise RelayError(
+            401,
+            "invalid_device_token",
+            "WebMessage device credential is invalid or revoked",
+        ) from exc
+    except IdempotencyConflict as exc:
+        raise RelayError(
+            409,
+            "idempotency_conflict",
+            "WebMessage GUID was already used with different message content",
+        ) from exc
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise RelayError(422, "invalid_message", str(exc)) from exc
+    if not duplicate:
+        otp_event = store.get_otp_delivery(message.id)
+        if otp_event:
+            await otp_broker.publish(otp_event)
+        await _publish_admin_message(message)
+        forwarding_engine_instance.schedule(message)
+    return JSONResponse(
+        status_code=200 if duplicate else 201,
+        content={"accepted": True, "duplicate": duplicate, "message_id": str(message.id)},
+    )
+
+
 @router.post("/ingest/mqtt")
 async def ingest_mqtt(
     request: Request,
@@ -1722,22 +1843,23 @@ async def claim_otp(
     if not isinstance(raw_phone_number, str) or not raw_phone_number.strip():
         raise RelayError(422, "phone_number_required", "phone_number is required for OTP claim")
     try:
-        phone_number = normalize_phone_number(raw_phone_number)
-        device_id = UUID(payload["device_id"]) if payload.get("device_id") else None
+        filters = _subscription_from_frame({**payload, "type": "subscribe"})
     except (TypeError, ValueError) as exc:
-        raise RelayError(422, "invalid_claim_filter", "phone_number or device_id is invalid") from exc
+        raise RelayError(422, "invalid_claim_filter", "phone_number, device_id, sender or keyword is invalid") from exc
     try:
-        otp = store.claim(
-            device_id=device_id,
-            phone_number=phone_number,
-            sender=payload.get("sender"),
-            keyword=payload.get("keyword"),
+        otp = await asyncio.to_thread(
+            store.claim,
+            device_id=UUID(filters.device_id) if filters.device_id else None,
+            phone_number=filters.phone_number,
+            sender=filters.sender,
+            keyword=filters.keyword,
         )
     except (LookupError, ValueError) as exc:
         raise RelayError(404, "otp_not_available", "No available OTP matched the filters") from exc
-    message = store.get_message(otp.message_id)
+    message = await asyncio.to_thread(store.get_message, otp.message_id)
     if not message:
         raise RelayError(404, "message_not_found", "Source message no longer exists")
+    await _publish_admin_message(message)
     return {
         "otp_id": str(otp.id),
         "code": otp.code,
@@ -1765,7 +1887,8 @@ async def claim_otp_text(
     except ValueError as exc:
         raise RelayError(422, "invalid_claim_filter", "phone_number is invalid") from exc
     try:
-        otp = store.claim(
+        otp = await asyncio.to_thread(
+            store.claim,
             device_id=device_id,
             phone_number=phone_number,
             sender=sender,
@@ -1773,6 +1896,9 @@ async def claim_otp_text(
         )
     except (LookupError, ValueError) as exc:
         raise RelayError(404, "otp_not_available", "No available OTP matched the filters") from exc
+    message = await asyncio.to_thread(store.get_message, otp.message_id)
+    if message is not None:
+        await _publish_admin_message(message)
     return PlainTextResponse(otp.code)
 
 
@@ -1795,7 +1921,7 @@ async def list_messages(
     require_admin(x_admin_token)
     if identity_status not in {None, "resolved", "unresolved", "conflict"}:
         raise RelayError(422, "invalid_filter", "Unsupported receiving identity status")
-    if otp_status not in {None, "available", "claimed", "expired"}:
+    if otp_status not in {None, "available", "delivering", "claimed", "expired"}:
         raise RelayError(422, "invalid_filter", "Unsupported OTP status")
     if (created_after is None) != (after_id is None):
         raise RelayError(
@@ -1888,7 +2014,8 @@ async def bulk_delete_messages(
 @router.get("/admin/otps")
 async def list_otps(x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
     require_admin(x_admin_token)
-    return [{"id": str(o.id), "message_id": str(o.message_id), "status": o.status, "expires_at": o.expires_at.isoformat()} for o in store.list_otps()]
+    # 带上来源消息摘要，管理端才能判断某条取码属于哪条短信；验证码明文不在这里返回。
+    return store.list_otp_sources()
 
 
 @router.post("/admin/retention/run")

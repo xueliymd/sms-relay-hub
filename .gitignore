@@ -31,7 +31,17 @@ local.properties
 work/
 .backups/
 .tmp/
+.work/
 null/
 PowerShell 7.6.5/
 ios-shortcut/config.local.json
 *.shortcut
+*.p12
+*.pem
+*.key
+*-PRIVATE-*.deb
+*-REPAIR-*.deb
+com.smsrelay.webmessage.plist
+com.smsrelay.ve.plist
+*_tmp.py
+temp_test_*

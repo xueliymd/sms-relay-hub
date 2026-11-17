@@ -1,2 +1,8 @@
 clients/ve-tweak/** text eol=lf
 clients/ve-tweak/patches/*.patch whitespace=-trailing-space,-space-before-tab
+clients/webmessage-relay/** text eol=lf
+*.sh text eol=lf
+*.deb binary
+*.apk binary
+*.zip binary
+*.sha256 text eol=lf

@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.health import router as health_router
 from app.api.relay import router as relay_router
 from app.api.updates import router as updates_router
+from app.core.config import settings
 from app.core.errors import RelayError, relay_error_handler
 from app.services.store import store
 from app.workers import retention_loop
@@ -27,7 +28,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await retention_task
 
 
-app = FastAPI(title="SMS Relay Hub", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="SMS Relay Hub", version=settings.platform_version, lifespan=lifespan)
 app.add_exception_handler(RelayError, relay_error_handler)
 app.include_router(health_router)
 app.include_router(relay_router)

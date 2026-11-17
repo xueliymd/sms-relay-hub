@@ -120,7 +120,8 @@ function Assert-NotContains {
 function Assert-AsciiUtf8LfFile {
     param(
         [Parameter(Mandatory)][string]$Label,
-        [Parameter(Mandatory)][string]$Path
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$AllowUnicode
     )
 
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -139,9 +140,11 @@ function Assert-AsciiUtf8LfFile {
     if ($bytes[$bytes.Length - 1] -ne 10) {
         throw "$Label must end with LF"
     }
-    foreach ($byte in $bytes) {
-        if ($byte -gt 0x7F) {
-            throw "$Label must contain ASCII text only"
+    if (-not $AllowUnicode) {
+        foreach ($byte in $bytes) {
+            if ($byte -gt 0x7F) {
+                throw "$Label must contain ASCII text only"
+            }
         }
     }
     try {
@@ -848,6 +851,8 @@ foreach ($platform in @('Magisk', 'KernelSU', 'APatch')) {
 Assert-Contains -Label 'Root README external acceptance boundary' -Text $rootReadmeText -Pattern '(?i)source|static'
 Assert-Contains -Label 'Root README external acceptance boundary' -Text $rootReadmeText -Pattern '(?i)真机|real device|external'
 
+& (Join-Path $PSScriptRoot 'verify_text_contract.ps1')
+
 $veRelativeFiles = @(
     'clients/ve-tweak/SMSRelayClient.h',
     'clients/ve-tweak/SMSRelayClient.m',
@@ -863,7 +868,9 @@ foreach ($relativePath in $veRelativeFiles) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "Ve artifact absent: $relativePath (vectors are valid; complete Task 3)"
     }
-    Assert-AsciiUtf8LfFile -Label "Ve artifact $relativePath" -Path $path
+    # Localized Markdown is UTF-8; executable sources and patches stay ASCII.
+    $isMarkdown = [IO.Path]::GetExtension($relativePath) -ieq '.md'
+    Assert-AsciiUtf8LfFile -Label "Ve artifact $relativePath" -Path $path -AllowUnicode:$isMarkdown
 }
 
 $veHeaderText = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $RepositoryRoot 'clients/ve-tweak/SMSRelayClient.h')

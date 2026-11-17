@@ -59,6 +59,9 @@ write_env_value() {
 # add settings introduced by newer releases so the running container actually
 # receives the same defaults as a fresh installation.
 migrate_env_defaults() {
+    # Version describes the installed source, not an operator preference. The
+    # saved .env must not keep displaying an older release after replacement.
+    write_env_value PLATFORM_VERSION 1.1.3
     otp_ttl=$(env_file_value OTP_TTL_SECONDS)
     if [ -z "$otp_ttl" ] || [ "$otp_ttl" = "1800" ]; then
         write_env_value OTP_TTL_SECONDS 600
@@ -230,7 +233,7 @@ migrate_env_defaults
 # new layers on every update and grew the build cache by ~1-2 GB each time;
 # run it manually only when a cache defect is suspected, then builder prune.
 compose build app
-compose up -d
+compose up -d --wait --wait-timeout 180
 compose ps
 trap - EXIT HUP INT TERM
 printf '%s\n' "update complete; backup retained at $BACKUP_DIR"
