@@ -1,6 +1,7 @@
 name: android
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - "android/**"
@@ -10,25 +11,47 @@ on:
       - "android/**"
       - ".github/workflows/android.yml"
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Verify Android CI contract
+        shell: pwsh
+        run: ./android/tests/ci_workflow_contract.ps1
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-      # setup-android 默认只装 cmdline-tools；CI 里这一步曾因为自动解析不到
-      # platform 35 而整步失败（远端 run 43582042151）。改为显式列出所需组件，
-      # 让失败点落在"缺哪个包"而不是模糊的 action 内部错误。
+      # setup-android@v3 splits on literal spaces. A YAML | block is passed as
+      # one invalid package ID (confirmed in run 44158405856), not three IDs.
       - uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          log-accepted-android-sdk-licenses: false
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
       - run: gradle -p android testDebugUnitTest lintDebug assembleDebug --no-daemon
+      - name: Upload Android verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-verification-${{ github.sha }}
+          path: |
+            android/app/build/reports/tests/testDebugUnitTest/
+            android/app/build/test-results/testDebugUnitTest/
+            android/app/build/reports/lint-results-debug.*
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload debug build for source verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-debug-${{ github.sha }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
