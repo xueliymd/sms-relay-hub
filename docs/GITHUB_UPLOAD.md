@@ -2,13 +2,15 @@
 
 ## 当前版本：1.1.3（2026-11-18）
 
+**当前备份修订标签为 v1.1.3-r1，平台运行版本仍是 1.1.3。** 原 v1.1.3 的 Android Actions 因 SDK 参数多行格式失败，未完成编译；该标签保留为历史，不移动、不冒充已通过版本。恢复请使用 main 或 v1.1.3-r1，并查看同一提交上的 android / source-verification 结果。
+
 本项目已有仓库 [xueliymd/sms-relay-hub](https://github.com/xueliymd/sms-relay-hub)，默认分支是 **main**。无需重新建仓、删除历史或强制推送。后文 2026-09-12 的“没有远端”是首次上传前的历史记录，不能当作当前状态。
 
 ### 本轮备份范围
 
 - 在原有 main 历史之上保留此前的设备指令超时、Android / Root 心跳、隐私显示等改动，增加 WebMessage 0.1.1、默认 90 秒可配置重试、WS 自动消耗、并发防重复领取、两款苹果插件教程与完整更新脚本。
 - 跟踪后端、前端、Android、Root、管理端、iOS 快捷指令、Ve 补丁、WebMessage 源码及公开客户端资源。GitHub 自带的 Source code.zip 只代表 Git 源码快照，不等同于经过筛选/校验的服务器更新包。
-- 服务器完整更新 ZIP、对应 .sha256 与不含隐私的核验报告应作为 **v1.1.3 Release 附件**保存，不把 deploy/dist、node_modules、SDK、数据库或本机运行环境提交进源码。发布是否完成以远端 refs、Release 附件及重新拉取的哈希核验为准。
+- 服务器完整更新 ZIP、对应 .sha256 与不含隐私的核验报告应作为 **v1.1.3-r1 Release 附件**保存，不把 deploy/dist、node_modules、SDK、数据库或本机运行环境提交进源码。发布是否完成以远端 refs、Release 附件及重新拉取的哈希核验为准。
 - 官方 Ve 2.3.4 两种 deb 走上游公开链接；它们不包含本平台上传通道。不能把本仓的 Ve 源码补丁称为已完成真机验收的集成 deb。
 
 ### 换电脑后恢复源码
@@ -24,7 +26,7 @@ git pull --ff-only origin main
 git status --short
 ```
 
-需要固定恢复 1.1.3 时，在已确认 v1.1.3 标签存在后执行 git switch --detach v1.1.3；后续要开发则新建工作分支，不在 detached 状态随意修改。已有本地改动时先检查差异并保存，不使用 reset --hard 覆盖。
+需要固定恢复修订版时，在已确认 v1.1.3-r1 标签存在后执行 git switch --detach v1.1.3-r1；后续要开发则新建工作分支，不在 detached 状态随意修改。已有本地改动时先检查差异并保存，不使用 reset --hard 覆盖。
 
 ### 开发与构建不需要把缓存上传
 
@@ -35,7 +37,16 @@ git status --short
 
 ### 更新已有服务器
 
-优先在 [Releases](https://github.com/xueliymd/sms-relay-hub/releases) 下载 v1.1.3 完整更新包和 .sha256，按 deploy/UPDATE-1.1.3.md 更新原安装；不要在已有数据库的服务器上当作新项目重新部署，也不要执行 docker compose down -v。
+优先在 [Releases](https://github.com/xueliymd/sms-relay-hub/releases) 下载 v1.1.3-r1 的 sms-relay-hub-update-1.1.3-r1-verified.zip 和同名 .sha256，按 deploy/UPDATE-1.1.3.md 更新原安装；不要在已有数据库的服务器上当作新项目重新部署，也不要执行 docker compose down -v。
+
+r1 没有改动短信转发、WS 消耗、数据库迁移或手机二进制。已经运行 1.1.3 / 伴生 0.1.1 的用户，不必只为修复 GitHub 构建而重装服务器或手机。服务器更新包不包含 Android / 管理端构建源码；完整开发源码在 Git 仓库，两者用途不同。
+
+### 持续验证覆盖范围
+
+- android：SDK 参数契约、JDK 17 / Gradle 8.9、单元测试、Lint 和 Debug APK 构建；Debug APK 仅用于源码可构建性检查，不能覆盖私有签名正式包。
+- source-verification：全量后端与 WebMessage 本机策略/安装器测试、Root 行为/编码契约、前端 npm ci / 测试 / 生产构建，并在 GitHub Linux runner 中从完整更新 ZIP 解包构建实际 Docker 镜像。
+- 发布附件另做网络下载后的 SHA-256 和源码比对。CI 通过不能代替真机短信、生产配置或真实服务器升级验收。
+- 文本工作区可能受 Git 换行转换影响；回拉核验按 Git blob 与模式一致性，并单独记录严格 UTF-8 的 CRLF/LF 差异。APK / ZIP / DEB 等二进制始终逐字节比较，不做标准化。
 
 如果服务器目录并不是 Git checkout，git pull 不适用；本项目支持上传 ZIP，再通过 apply-update.sh 自动检测已有 Compose 项目、备份并更新。GitHub 上传不会自动更新服务器容器或手机插件。
 

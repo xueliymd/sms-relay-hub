@@ -1,5 +1,7 @@
 # SMS Relay Hub 1.1.3：90 秒插件与苹果教程完整更新
 
+**GitHub 完整备份修订为 v1.1.3-r1。** r1 修复云端 Android 构建配置、补入本页引用的 GitHub 备份教程并增强恢复核验；平台运行版本仍为 1.1.3，手机包仍为 0.1.1。已部署 1.1.3 的用户不用只为此次 CI / 文档修订重装。原 v1.1.3 标签不覆盖，后续恢复使用 main 或 v1.1.3-r1。
+
 这是**完整更新包，不是仅苹果教程的增量包**。保留 1.1.2 的 WS 自动消耗、HTTP/WS 防重复领取、默认 10 分钟取码、指令超时、页面及此前本地修复；包含当前后端、前端、数据库迁移、部署脚本和公开客户端资源。
 
 ## 本次改动
@@ -20,14 +22,14 @@
 
 当前连接的 iPhone 6 已由用户在 Filza 安装 0.1.1，USB 核对安装状态、动态库哈希、新进程/重载和配置字节未变；旧配置未指定时间，因此使用 90 秒默认值。**不用在这台手机重复安装或导入配置。** 没有修改官方 WebMessage，没有重启整机，没有在本轮重新做真实短信或断网 90 秒边界测试。
 
-Android / Root / Air724 / 取码脚本不需为本次苹果资源更新升级。Ve 不要装到当前 iPhone 6 / iOS 12。服务器更新由用户执行；GitHub 备份与恢复步骤见 docs/GITHUB_UPLOAD.md。以远端 main / v1.1.3 的实际提交为准，不把仅保存在本机的修改当成已经上传。
+Android / Root / Air724 / 取码脚本不需为本次苹果资源更新升级。Ve 不要装到当前 iPhone 6 / iOS 12。服务器更新由用户执行；GitHub 备份与恢复步骤见 docs/GITHUB_UPLOAD.md。以远端 main / v1.1.3-r1 的实际提交为准，不把仅保存在本机的修改当成已经上传。
 
 ## 服务器正式更新命令
 
 先把下面两个文件上传到服务器 **/root**：
 
-- sms-relay-hub-update-1.1.3-ios-guides.zip
-- sms-relay-hub-update-1.1.3-ios-guides.zip.sha256
+- sms-relay-hub-update-1.1.3-r1-verified.zip
+- sms-relay-hub-update-1.1.3-r1-verified.zip.sha256
 
 以下在 **Linux 服务器 SSH 终端**执行，不在电脑 PowerShell 或手机执行。沿用你此前已检测出的 **/root/relay** 安装、Compose 项目 **deploy**；不要新建一套空实例。
 
@@ -35,9 +37,9 @@ Android / Root / Air724 / 取码脚本不需为本次苹果资源更新升级。
 (
   set -eu
   cd /root
-  sha256sum -c sms-relay-hub-update-1.1.3-ios-guides.zip.sha256
+  sha256sum -c sms-relay-hub-update-1.1.3-r1-verified.zip.sha256
   UPDATE_DIR="$(mktemp -d /root/relay-update-1.1.3.XXXXXX)"
-  unzip -q /root/sms-relay-hub-update-1.1.3-ios-guides.zip -d "$UPDATE_DIR"
+  unzip -q /root/sms-relay-hub-update-1.1.3-r1-verified.zip -d "$UPDATE_DIR"
   sh "$UPDATE_DIR/deploy/apply-update.sh" /root/relay
 )
 ```

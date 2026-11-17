@@ -469,7 +469,9 @@ if (-not $posixShellPath) {
         # translating the parent Windows PATH for a non-login shell. Set the
         # POSIX paths inside the shell so dirname/mktemp and the rest of the
         # core utilities are available consistently.
-        & $posixShellPath -c 'PATH=/usr/bin:/bin:$PATH; export PATH; exec "$1"' sh $rootBehaviorPath
+        # The tracked test script has mode 100644. Invoke its interpreter
+        # explicitly so a fresh Linux clone does not need a local chmod.
+        & $posixShellPath -c 'PATH=/usr/bin:/bin:$PATH; export PATH; exec sh "$1"' sh $rootBehaviorPath
         if ($LASTEXITCODE -ne 0) {
             throw "Root POSIX behavior harness failed with exit code $LASTEXITCODE"
         }

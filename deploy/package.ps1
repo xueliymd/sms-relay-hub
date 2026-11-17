@@ -82,6 +82,7 @@ try {
     Copy-PackageItem (Join-Path $repositoryRoot "docs/WEBMESSAGE-ROLLOUT.md") (Join-Path $staging "docs/WEBMESSAGE-ROLLOUT.md")
     Copy-PackageItem (Join-Path $repositoryRoot "docs/WS-OTP-CONSUMPTION-2026-11-17.md") (Join-Path $staging "docs/WS-OTP-CONSUMPTION-2026-11-17.md")
     Copy-PackageItem (Join-Path $repositoryRoot "docs/WEBMESSAGE-RETRY-90S-2026-11-18.md") (Join-Path $staging "docs/WEBMESSAGE-RETRY-90S-2026-11-18.md")
+    Copy-PackageItem (Join-Path $repositoryRoot "docs/GITHUB_UPLOAD.md") (Join-Path $staging "docs/GITHUB_UPLOAD.md")
 
     foreach ($relative in @(
         "web/node_modules",
@@ -210,6 +211,7 @@ try {
         "deploy/UPDATE-1.1.3.md",
         "docs/WS-OTP-CONSUMPTION-2026-11-17.md",
         "docs/WEBMESSAGE-RETRY-90S-2026-11-18.md",
+        "docs/GITHUB_UPLOAD.md",
         "deploy/compose.yml",
         "deploy/bootstrap.ps1",
         "deploy/preflight.ps1",

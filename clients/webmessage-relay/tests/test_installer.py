@@ -2,22 +2,39 @@
 
 import os
 import plistlib
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-BASH = Path("E:/Program Files/Git/bin/bash.exe")
+
+
+def bash_path() -> Path:
+    override = os.environ.get("RELAY_TEST_BASH")
+    if override:
+        candidate = Path(override)
+    elif found := shutil.which("bash"):
+        candidate = Path(found)
+    elif os.name == "nt" and (git := shutil.which("git")):
+        candidate = Path(git).resolve().parent.parent / "bin/bash.exe"
+    else:
+        raise AssertionError("Bash is required; install Bash or set RELAY_TEST_BASH")
+    assert candidate.is_file(), "Configured Bash executable does not exist"
+    return candidate
 
 
 def posix(path: Path) -> str:
     value = path.resolve().as_posix()
-    return "/" + value[0].lower() + value[2:]
+    if len(value) > 2 and value[1] == ":":
+        return "/" + value[0].lower() + value[2:]
+    return value
 
 
 @pytest.mark.parametrize("scenario", ["upgrade", "new", "kickstart_failed", "daemon_missing"])
 def test_install_preserves_connection_or_creates_disabled_default(tmp_path, scenario):
+    bash = bash_path()
     preferences = tmp_path / "var/mobile/Library/Preferences"
     preferences.mkdir(parents=True)
     documents = tmp_path / "var/mobile/Documents"
@@ -47,9 +64,9 @@ export -f chown plutil stat launchctl
 exec "$BASH" --noprofile --norc "$INSTALLER" configure
 ''', encoding="utf-8", newline="\n")
     calls = tmp_path / "calls.txt"
-    env = {**os.environ, "BASH": posix(BASH), "INSTALLER": posix(installer),
+    env = {**os.environ, "BASH": posix(bash), "INSTALLER": posix(installer),
            "CALLS": posix(calls), "SCENARIO": scenario, "MSYS_NO_PATHCONV": "1"}
-    result = subprocess.run([str(BASH), "--noprofile", "--norc", posix(wrapper)],
+    result = subprocess.run([str(bash), "--noprofile", "--norc", posix(wrapper)],
                             env=env, capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stderr
     if scenario == "new":

@@ -1,0 +1,61 @@
+name: source-verification
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-and-clients:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install declared backend dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e './backend[dev]'
+      - name: Run backend and native WebMessage policy tests
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider backend/tests clients/webmessage-relay/tests --junitxml=test-results.xml
+      - name: Verify client protocol, Root behavior, and text contracts
+        shell: pwsh
+        run: ./clients/tests/verify_vectors.ps1
+      - name: Retain test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-client-verification-${{ github.sha }}
+          path: test-results.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  web-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web --no-audit --no-fund
+      - run: npm test --prefix web
+      - run: npm run build --prefix web
+      - name: Build complete server update archive
+        shell: pwsh
+        run: ./deploy/package-update.ps1 -Output deploy/dist/sms-relay-hub-ci-update.zip
+      - name: Build actual container from the update archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/sms-relay-package"
+          unzip -q deploy/dist/sms-relay-hub-ci-update.zip -d "$RUNNER_TEMP/sms-relay-package"
+          docker build -f "$RUNNER_TEMP/sms-relay-package/deploy/Dockerfile" -t sms-relay-source-check "$RUNNER_TEMP/sms-relay-package"

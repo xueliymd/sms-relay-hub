@@ -306,6 +306,16 @@ def test_server_package_requires_current_ios_binary_configuration_and_guides() -
         ).read_bytes()
 
 
+def test_server_package_includes_the_backup_and_restore_guide_it_links() -> None:
+    package_script = (ROOT / "deploy" / "package.ps1").read_text(encoding="utf-8")
+    guide = "docs/GITHUB_UPLOAD.md"
+    assert (ROOT / guide).is_file()
+    assert guide in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f'Copy-PackageItem (Join-Path $repositoryRoot "{guide}")' in package_script
+    required_entries = package_script.split("$requiredEntries = @(", 1)[1].split("\n    )", 1)[0]
+    assert f'"{guide}"' in required_entries
+
+
 def test_server_package_writes_forward_slash_zip_entry_names() -> None:
     # Compress-Archive on Windows PowerShell 5.1 stores backslash-separated entry
     # names. Info-ZIP on the server still extracts them, but it warns and returns

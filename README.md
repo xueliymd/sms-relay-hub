@@ -4,6 +4,8 @@
 
 ## 1.1.3：WebMessage 默认 90 秒与两款苹果插件教程
 
+**GitHub 备份修订：v1.1.3-r1。** 原 v1.1.3 标签保留，不覆盖历史；r1 修正 Android CI 的 SDK 包名参数、补齐更新包链接到的备份教程，并加入干净环境的后端、前端、客户端与容器构建检查。平台及手机功能版本仍分别为 1.1.3 / WebMessage 0.1.1，已部署用户不必仅为 CI 修复重装。恢复时选 main 或 v1.1.3-r1；发布附件和核验结果以 [Releases](https://github.com/xueliymd/sms-relay-hub/releases) 为准。
+
 - WebMessage 伴生插件 0.1.1：默认上传失败窗口改为 90 秒，RetryWindowSeconds 可在 Filza 中手动设置为 1–180 的整数；旧配置无需改写，成功移除任务、过期不补发、重试不续期，不删除原短信。
 - 平台下载按钮、二维码、生成的 plist 和安装文档同步到新版。手机 deb 升级和服务器更新是两件事，升级平台不会自动升级已安装的插件。
 - WingCH/Ve 教程补齐官方 **2.3.4 Pre-release** 的 rootless / RootHide deb 直链、二维码、安装流程及新功能；不再漏看预发布 Assets。官方包不含本平台通道，需区分官方 deb 与本平台源码集成构建，后者尚未完成兼容真机验收。

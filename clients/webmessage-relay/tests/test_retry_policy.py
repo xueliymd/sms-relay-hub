@@ -2,7 +2,9 @@
 
 import ctypes
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,33 +17,46 @@ WORKSPACE = ROOT.parents[1]
 def policy(tmp_path_factory):
     header = ROOT / "RetryPolicy.h"
     assert header.is_file(), "The production client must provide the retry policy header"
-    toolchain = Path(os.environ.get(
-        "SMSRELAY_TEST_TOOLCHAIN",
-        str(WORKSPACE / ".work/ios-build-tools/toolchain/toolchain/windows/iphone/bin"),
-    ))
-    clang = toolchain / "clang.exe"
-    linker = toolchain / "lld.exe"
-    assert clang.is_file() and linker.is_file(), "Explicit native test compiler required"
     folder = tmp_path_factory.mktemp("webmessage-retry-policy")
     source = folder / "policy.c"
     source.write_text(
         '#include "RetryPolicy.h"\n'
+        '#ifdef _WIN32\n'
         'int _fltused = 0;\n'
-        '__declspec(dllexport) double window(double value, int integer_number) {\n'
+        '#define EXPORT __declspec(dllexport)\n'
+        '#else\n'
+        '#define EXPORT\n'
+        '#endif\n'
+        'EXPORT double window(double value, int integer_number) {\n'
         '    return SMSRelayValidatedRetryWindow(value, integer_number);\n'
         '}\n'
-        '__declspec(dllexport) double remaining(double first, double window, double now) {\n'
+        'EXPORT double remaining(double first, double window, double now) {\n'
         '    return SMSRelayRemainingRetryLifetime(first, window, now);\n'
         '}\n',
         encoding="utf-8",
     )
-    obj = folder / "policy.obj"
-    library = folder / "policy.dll"
-    subprocess.run([str(clang), "-target", "x86_64-pc-windows-msvc", "-ffreestanding",
-                    "-fno-stack-protector", "-O2", "-I", str(ROOT), "-c", str(source),
-                    "-o", str(obj)], check=True, capture_output=True, timeout=30)
-    subprocess.run([str(linker), "-flavor", "link", "/dll", "/noentry", "/nodefaultlib",
-                    str(obj), "/out:" + str(library)], check=True, capture_output=True, timeout=30)
+    if os.name == "nt":
+        toolchain = Path(os.environ.get(
+            "SMSRELAY_TEST_TOOLCHAIN",
+            str(WORKSPACE / ".work/ios-build-tools/toolchain/toolchain/windows/iphone/bin"),
+        ))
+        clang = toolchain / "clang.exe"
+        linker = toolchain / "lld.exe"
+        assert clang.is_file() and linker.is_file(), "Explicit native test compiler required"
+        obj = folder / "policy.obj"
+        library = folder / "policy.dll"
+        subprocess.run([str(clang), "-target", "x86_64-pc-windows-msvc", "-ffreestanding",
+                        "-fno-stack-protector", "-O2", "-I", str(ROOT), "-c", str(source),
+                        "-o", str(obj)], check=True, capture_output=True, timeout=30)
+        subprocess.run([str(linker), "-flavor", "link", "/dll", "/noentry", "/nodefaultlib",
+                        str(obj), "/out:" + str(library)], check=True, capture_output=True, timeout=30)
+    else:
+        compiler = shutil.which(os.environ.get("CC", "cc"))
+        assert compiler, "A native C compiler is required; install cc or set CC"
+        library = folder / ("policy.dylib" if sys.platform == "darwin" else "policy.so")
+        link_mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
+        subprocess.run([compiler, link_mode, "-fPIC", "-O2", "-I", str(ROOT), str(source),
+                        "-o", str(library)], check=True, capture_output=True, timeout=30)
     result = ctypes.CDLL(str(library))
     result.window.argtypes = [ctypes.c_double, ctypes.c_int]
     result.window.restype = ctypes.c_double
