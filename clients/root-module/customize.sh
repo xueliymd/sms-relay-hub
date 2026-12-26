@@ -15,7 +15,13 @@ runtime_source=$MODPATH/bin/$runtime_name
 runtime_target=$MODPATH/system/bin/sms-relay-runtime
 [ -f "$runtime_source" ] || abort "runtime_unavailable"
 mkdir -p "$MODPATH/system/bin" || abort "install_failed"
-cp -f "$runtime_source" "$runtime_target" || abort "install_failed"
+if [ -f "$runtime_target" ]; then
+    # Overwrite in place so existing bind-mounted /system/bin inodes stay valid.
+    cat "$runtime_source" > "$runtime_target" || abort "install_failed"
+    chmod 0755 "$runtime_target" || abort "install_failed"
+else
+    cp "$runtime_source" "$runtime_target" || abort "install_failed"
+fi
 
 set_perm "$MODPATH/service.sh" 0 0 0755 ""
 set_perm "$MODPATH/action.sh" 0 0 0755 ""

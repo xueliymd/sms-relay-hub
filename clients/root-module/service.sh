@@ -450,7 +450,7 @@ process_claim_message() {
     message_id=${claim_path##*/}
     message_id=${message_id%.json}
     [ ! -e "$DISABLED_MARKER" ] || return 2
-    upload_status=$("$UPLOADER" --config "$CONFIG_PATH" --idempotency-key "$message_id" "$claim_path" 2>/dev/null)
+    upload_status=$(SMS_RELAY_RUNTIME="$RUNTIME" "$UPLOADER" --config "$CONFIG_PATH" --idempotency-key "$message_id" "$claim_path" 2>/dev/null)
     case "$upload_status" in
         2??)
             if ! rm "$claim_path" >/dev/null 2>&1; then

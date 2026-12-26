@@ -91,7 +91,7 @@ func TestModuleHotSwapPromotesStagedAndRestartsWorkerWithoutReboot(t *testing.T)
 		t.Fatalf("unexpected hot swap result: %+v", res)
 	}
 	if _, err := os.Stat(stagedDir); !os.IsNotExist(err) {
-		t.Fatalf("staged dir should be promoted away, err=%v", err)
+		t.Fatalf("staged dir should be consumed after in-place sync, err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(liveDir, "update")); !os.IsNotExist(err) {
 		t.Fatal("update marker must not remain in live dir")
@@ -198,5 +198,37 @@ func TestModuleHotSwapRefusesWhenNeitherLiveNorStagedUpdated(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "module files not updated") {
 		t.Fatalf("expected version mismatch refusal, got %v", err)
+	}
+}
+func TestAtomicReplaceInDirKeepsDirectoryInodeAndUpdatesRunningBinaryPath(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "runtime")
+	src := filepath.Join(dir, "src")
+	if err := os.WriteFile(dst, []byte("old-inode-content"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte("new-binary-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirBefore, _ := os.Stat(dir)
+	if err := atomicReplaceInDir(src, dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirAfter, _ := os.Stat(dir)
+	after, err := os.Stat(dst)
+	_ = before
+	if err != nil || after.Size() != int64(len("new-binary-content")) {
+		t.Fatalf("binary path was not replaced atomically: after=%v err=%v", after, err)
+	}
+	if !os.SameFile(dirBefore, dirAfter) {
+		t.Fatal("directory inode must stay unchanged")
+	}
+	raw, _ := os.ReadFile(dst)
+	if string(raw) != "new-binary-content" {
+		t.Fatalf("content=%q", raw)
 	}
 }

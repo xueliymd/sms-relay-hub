@@ -308,6 +308,9 @@ func (runner contentProviderRunner) readSIMField(ctx context.Context, rowID int6
 	if err != nil {
 		return "", false
 	}
+	if trimmed := strings.TrimSpace(value); strings.EqualFold(trimmed, "null") || trimmed == "NULL" {
+		return "", false
+	}
 	return value, true
 }
 
