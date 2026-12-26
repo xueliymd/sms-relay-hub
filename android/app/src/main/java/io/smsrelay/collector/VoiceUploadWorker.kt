@@ -47,6 +47,7 @@ object VoiceUploadQueue {
         context: Context,
         caller: String,
         simSlot: Int?,
+        subscriptionId: Int? = null,
         callStartMillis: Long,
         idleAtMillis: Long,
         durationSeconds: Double,
@@ -76,6 +77,7 @@ object VoiceUploadQueue {
             .put("customRecordDir", customRecordDir)
             .put("enqueuedAtMillis", System.currentTimeMillis())
         normalizeSimSlot(simSlot)?.let { meta.put("simSlot", it) }
+        subscriptionId?.takeIf { it >= 0 }?.let { meta.put("subscriptionId", it) }
         writeTextAtomic(File(jobDir, META_FILE), meta.toString())
 
         enqueueJobWork(appCtx, jobName, initialDelayMillis = 0L)
@@ -219,12 +221,14 @@ object VoiceUploadQueue {
             val duration = chosen.durationSecondsHint?.takeIf { it > 0.5 }
                 ?: meta.optDouble("durationSeconds", 1.0)
             val simSlot = if (meta.has("simSlot") && !meta.isNull("simSlot")) meta.optInt("simSlot") else null
+            val subscriptionId = if (meta.has("subscriptionId") && !meta.isNull("subscriptionId")) meta.optInt("subscriptionId") else null
             val (payloadString, idemKey) = VoiceRelayClient.buildPayloadJson(
                 recording = chosen,
                 caller = meta.optString("caller", ""),
                 durationSeconds = duration,
                 simSlot = simSlot,
                 receivedAtIso = java.time.Instant.ofEpochMilli(chosen.modifiedAtMillis).toString(),
+                subscriptionId = subscriptionId,
             )
             // 先落盘固定请求体再上传：此后任何重试/进程重启发送的都是逐字节相同的内容。
             writeTextAtomic(payloadFile, payloadString)

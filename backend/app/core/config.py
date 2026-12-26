@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     admin_password: str = ""
     database_url: str
     data_encryption_key: str
-    platform_version: str = "1.2.10"
+    platform_version: str = "1.2.11"
     public_base_url: str = ""
     relay_site: str = ":80"
     http_port: int = Field(default=80, ge=1, le=65535)

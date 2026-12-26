@@ -429,3 +429,17 @@ def test_recent_sms_result_stays_encrypted_at_rest(client: TestClient) -> None:
         headers={**ADMIN_HEADERS, "X-Nonce": "cmd-enc-list"},
     ).json()
     assert listed[0]["result"]["messages"][0]["body"] == "验证码 9999"
+
+
+def test_open_voice_window_enqueues_policy_sync_command(client: TestClient) -> None:
+    from app.core.config import settings
+    device_id, secret = create_hmac_device(client)
+    opened = store.open_device_voice_window(device_id, ttl_seconds=120)
+    assert opened["enabled"] is True
+    polled = client.get(
+        f"/api/v1/devices/{device_id}/commands/pending",
+        headers=signed_headers(device_id, secret, b"", nonce="voice-window-poll-1"),
+    )
+    assert polled.status_code == 200
+    types = [c["command_type"] for c in polled.json()["commands"]]
+    assert "sync_voice_policy" in types

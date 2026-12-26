@@ -682,3 +682,19 @@ def test_probe_local_asr_runtime_enforces_minimum_file_sizes(tmp_path: Path) -> 
     too_small_tokens = probe_local_asr_runtime(str(tmp_path))
     assert too_small_tokens["tokens_present"] is False
     assert too_small_tokens["ready"] is False
+
+
+def test_voice_otp_single_unlabeled_token_falls_back_to_pool_candidate() -> None:
+    for transcript in ("123456", "请按提示输入 8842", "本次播报结果 492017 结束"):
+        result = extract_voice_code(transcript)
+        assert result.code is not None, transcript
+        assert result.confidence in {"high", "medium"}
+
+    bare = extract_voice_code("本次播报结果 739201 接听完毕")
+    assert bare.code == "739201"
+    assert bare.confidence == "medium"
+
+
+def test_voice_otp_does_not_extract_digits_from_mobile_or_hotline() -> None:
+    assert extract_voice_code("来电号码 12345678 正在拨打").code is None
+    assert extract_voice_code("客服电话 95588 请注意接听").code is None

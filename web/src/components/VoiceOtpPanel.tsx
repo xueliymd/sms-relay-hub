@@ -174,6 +174,16 @@ export function VoiceOtpPanel({
     void loadVoiceRecords();
   }, [loadVoiceRecords]);
 
+  // While the answer window is open, auto-refresh recognition records silently
+  // every 4 seconds so newly uploaded voice OTPs appear without manual clicks.
+  useEffect(() => {
+    if (windowRemaining <= 0 || !token.trim()) return;
+    const timer = window.setInterval(() => {
+      void loadVoiceRecords();
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [windowRemaining > 0, loadVoiceRecords, token]);
+
   useEffect(() => {
     if (windowRemaining <= 0) return;
     const timer = window.setInterval(() => {
@@ -284,7 +294,10 @@ export function VoiceOtpPanel({
       setPolicyMode(updated.mode);
       const remaining = updated.window_active ? Math.max(0, Math.round(updated.window_remaining_seconds)) : 0;
       setWindowRemaining(remaining);
-      setPolicyNotice(`接听窗口已开启，剩余约 ${remaining} 秒。`);
+      setPolicyNotice(
+        `接听窗口已开启，剩余约 ${remaining} 秒。已通知手机立即同步窗口策略（响铃时手机也会实时拉取最新窗口），识别记录每 4 秒自动刷新。`,
+      );
+      void loadVoiceRecords();
     } catch (error) {
       setPolicyNotice(`开启窗口失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {

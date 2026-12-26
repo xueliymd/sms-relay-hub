@@ -76,6 +76,7 @@ DEVICE_COMMAND_TYPES = {
     "query_battery": "查询电量与充电状态",
     "query_recent_sms": "查询设备最近短信摘要",
     "trigger_upload": "触发设备立即上报队列",
+    "sync_voice_policy": "同步最新语音接听策略",
 }
 
 VOICE_POLICY_MODES = frozenset({"off", "window", "always", "hybrid"})
@@ -2623,6 +2624,37 @@ class RelayStore:
                 )
                 return self._device_command_from_model(model)
 
+    def _enqueue_voice_policy_sync_locked(
+        self, session: Session, device_id: str, now: datetime
+    ) -> None:
+        """Best-effort nudge for already-connected apps to refresh voice window immediately.
+
+        New app builds also fetch policy on every ring when cached policy says
+        'do not answer', so scripts using old APKs still benefit from this queue
+        without any new authorization switch.
+        """
+        recent_cutoff = now - timedelta(seconds=15)
+        existing = session.scalar(
+            select(func.count())
+            .select_from(DeviceCommandModel)
+            .where(
+                DeviceCommandModel.device_id == device_id,
+                DeviceCommandModel.command_type == "sync_voice_policy",
+                DeviceCommandModel.status == "pending",
+                DeviceCommandModel.created_at >= recent_cutoff,
+            )
+        )
+        if (existing or 0) > 0:
+            return
+        session.add(
+            DeviceCommandModel(
+                id=str(uuid4()),
+                device_id=device_id,
+                command_type="sync_voice_policy",
+                status="pending",
+            )
+        )
+
     def take_pending_device_commands(self, device_id: UUID | str, limit: int = 10) -> list[dict[str, Any]]:
         """设备轮询取指令：返回可执行指令并置为 sent。
 
@@ -3045,6 +3077,8 @@ class RelayStore:
                 policy.updated_at = now
                 if data.get("clear_window"):
                     policy.window_expires_at = None
+                if device.client_type in DEVICE_COMMAND_CLIENT_TYPES:
+                    self._enqueue_voice_policy_sync_locked(session, str(device_id), now)
                 self._audit(
                     session,
                     "voice_policy.updated",
@@ -3090,6 +3124,8 @@ class RelayStore:
                         policy.mode = "window"
                 policy.window_expires_at = expires_at
                 policy.updated_at = now
+                if device.client_type in DEVICE_COMMAND_CLIENT_TYPES:
+                    self._enqueue_voice_policy_sync_locked(session, str(device_id), now)
                 self._audit(
                     session,
                     "voice_policy.window_opened",

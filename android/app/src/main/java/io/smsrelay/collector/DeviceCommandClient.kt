@@ -92,6 +92,12 @@ data class CommandHttpResponse(val statusCode: Int, val body: String)
 object DeviceCommandExecutor {
 
     fun execute(context: Context, commandType: String, config: SmsRelayConfig): Map<String, Any?> {
+        // Policy sync only refreshes public voice-answer policy from our own server;
+        // no SMS/mic data is read, so it is safe to allow without extra user switch.
+        if (commandType == "sync_voice_policy") {
+            VoicePolicySync.refreshAsync(context, force = true)
+            return mapOf("ok" to true, "action" to "voice_policy_refresh_scheduled")
+        }
         val settings = CommandSettingsStore(context)
         if (!settings.isAuthorized(commandType)) {
             return mapOf(

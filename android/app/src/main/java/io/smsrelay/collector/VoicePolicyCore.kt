@@ -90,6 +90,7 @@ data class EndedVoiceSession(
     val wasOffhook: Boolean,
     val caller: String,
     val simSlot: Int?,
+    val simSubscriptionId: Int?,
     val ringingAtMillis: Long,
     val offhookAtMillis: Long,
     val idleAtMillis: Long,
@@ -109,6 +110,7 @@ class VoiceCallSessionGuard {
 
     private var caller: String = ""
     private var simSlot: Int? = null
+    private var simSubscriptionId: Int? = null
     private var ringingAtMillis: Long = 0L
     private var offhookAtMillis: Long = 0L
 
@@ -120,10 +122,12 @@ class VoiceCallSessionGuard {
         policy: VoicePolicyState,
         localEnabled: Boolean,
         relayEnabled: Boolean,
+        simSubscriptionId: Int? = null,
     ): RingPlan {
         generation += 1L
         this.caller = caller.orEmpty().trim()
         this.simSlot = normalizeSimSlot(simSlot)
+        this.simSubscriptionId = simSubscriptionId?.takeIf { it >= 0 }
         ringingAtMillis = nowMillis
         offhookAtMillis = 0L
         val auto = localEnabled && relayEnabled && policy.shouldAutoAnswer(caller, nowMillis / 1000L)
@@ -172,6 +176,7 @@ class VoiceCallSessionGuard {
             wasOffhook = phase == VoiceCallPhase.OFFHOOK_HANDLED && offhookAtMillis > 0L,
             caller = caller,
             simSlot = simSlot,
+            simSubscriptionId = simSubscriptionId,
             ringingAtMillis = ringingAtMillis,
             offhookAtMillis = offhookAtMillis,
             idleAtMillis = nowMillis,
@@ -180,6 +185,7 @@ class VoiceCallSessionGuard {
         phase = VoiceCallPhase.IDLE
         caller = ""
         simSlot = null
+        simSubscriptionId = null
         ringingAtMillis = 0L
         offhookAtMillis = 0L
         return ended
@@ -190,6 +196,9 @@ fun normalizeSimSlot(value: Int?): Int? = value?.takeIf { it in 0..7 }
 
 fun extractVoiceSimSlot(extras: Map<String, Any?>): Int? =
     normalizeSimSlot(SmsSubscriptionHintResolver.resolve(extras, emptyList()).slotIndex)
+
+fun extractVoiceSubscriptionId(extras: Map<String, Any?>): Int? =
+    SmsSubscriptionHintResolver.resolve(extras, emptyList()).subscriptionId?.takeIf { it >= 0 }
 
 fun sha256HexLower(bytes: ByteArray): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(bytes)

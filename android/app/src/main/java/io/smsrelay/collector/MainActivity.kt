@@ -757,6 +757,31 @@ class MainActivity : Activity() {
             ),
         )
         connectCard.addView(pillButton("从相册选择二维码") { startQrFromGallery() })
+        val enrollJsonInput = input("粘贴配置 JSON（{\"v\":1,\"type\":\"sms-relay-enroll\",...}）").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setSingleLine(false)
+            minLines = 2
+        }
+        connectCard.addView(enrollJsonInput)
+        connectCard.addView(
+            pillButton("粘贴 JSON 导入配置（自动读取剪贴板）") {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                val clipText = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().trim()
+                val typed = enrollJsonInput.text.toString().trim()
+                val candidate = when {
+                    typed.startsWith("{") -> typed
+                    clipText.startsWith("{") -> clipText.also { enrollJsonInput.setText(it) }
+                    typed.isNotBlank() -> typed
+                    else -> ""
+                }
+                if (candidate.isBlank()) {
+                    Toast.makeText(this, "请先把配置 JSON 复制到剪贴板，或粘贴到上方输入框", Toast.LENGTH_LONG).show()
+                    return@pillButton
+                }
+                enrollFromQr(candidate)
+            },
+        )
         container.addView(connectCard)
 
         // 卡片 3：语音验证码自动接听与识别
@@ -1071,13 +1096,13 @@ class MainActivity : Activity() {
                     BackgroundRuntime.start(this)
                     Toast.makeText(
                         this,
-                        "扫码配置成功${enrollment.deviceName?.let { "：$it" } ?: ""}",
+                        "配置导入成功${enrollment.deviceName?.let { "：$it" } ?: ""}",
                         Toast.LENGTH_LONG,
                     ).show()
                     refreshStatus()
                 }.onFailure { error ->
-                    uploadStatus.text = "扫码配置失败：${error.message ?: "二维码无效"}"
-                    Toast.makeText(this, error.message ?: "扫码配置失败", Toast.LENGTH_LONG).show()
+                    uploadStatus.text = "配置导入失败：${error.message ?: "配置无效"}"
+                    Toast.makeText(this, error.message ?: "配置导入失败", Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
@@ -1461,7 +1486,11 @@ class MainActivity : Activity() {
             refreshStatus()
             return
         }
-        requestPermissions(missing, requestCode)
+        try {
+            requestPermissions(missing, requestCode)
+        } catch (error: SecurityException) {
+            showRestrictedPermissionDialog(missing)
+        }
     }
 
     private fun notifyPermissionResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -1475,10 +1504,85 @@ class MainActivity : Activity() {
         val message = if (denied.isEmpty()) {
             "权限已授予"
         } else {
-            "未授予：" + denied.joinToString("、") + "（如被系统“拒绝且不再询问”，请到应用信息里手动开启）"
+            "未授予：" + denied.joinToString("、")
         }
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        if (denied.isNotEmpty() && permissions.any {
+                it == Manifest.permission.RECEIVE_SMS || it == Manifest.permission.READ_SMS
+            }
+        ) {
+            val stillMissing = permissions.filterNot { isGranted(it) }.toTypedArray()
+            if (stillMissing.isNotEmpty()) showRestrictedPermissionDialog(stillMissing)
+        }
         refreshStatus()
+    }
+
+    /**
+     * 小米 HyperOS / ColorOS 对非商店安装的 APK 会锁死「短信」等敏感权限，
+     * 普通弹窗请求会被系统直接拒绝；这里给出直达设置、Root 授权与 ADB 三种出口。
+     */
+    private fun showRestrictedPermissionDialog(missing: Array<String>) {
+        val labels = missing.joinToString("、") { permissionLabel(it) }
+        AlertDialog.Builder(this)
+            .setTitle("短信权限被系统拦截")
+            .setMessage(
+                "未授予：$labels\n\n" +
+                    "若系统提示「未知来源应用，已拒绝获取敏感权限」（常见于小米 HyperOS / 红米）：\n" +
+                    "1. 点下方「去应用详情开启」，进入后点右上角 ⋮（或权限页右上角 ⋮），开启「允许受限制的设置」，再把短信权限改为允许。\n" +
+                    "2. 若没有该菜单，点「复制 ADB 命令」到电脑执行一次即可永久解除。\n" +
+                    "3. 已 Root 机型可直接点「Root 自动授权」。"
+            )
+            .setPositiveButton("去应用详情开启") { _, _ ->
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName"),
+                        ),
+                    )
+                }
+            }
+            .setNeutralButton("复制 ADB 命令") { _, _ ->
+                copyAdbGrantCommand(missing)
+            }
+            .setNegativeButton("Root 自动授权") { _, _ ->
+                tryRootGrantPermissions(missing)
+            }
+            .show()
+    }
+
+    private fun copyAdbGrantCommand(permissions: Array<String>) {
+        val command = permissions.joinToString("\n") { permission ->
+            "adb shell pm grant $packageName $permission"
+        }
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("adb-grant", command))
+        Toast.makeText(this, "已复制 ${permissions.size} 条 ADB 授权命令", Toast.LENGTH_LONG).show()
+    }
+
+    private fun tryRootGrantPermissions(permissions: Array<String>) {
+        Toast.makeText(this, "正在尝试 Root 授权…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val script = buildString {
+                for (permission in permissions) {
+                    appendLine("pm grant $packageName $permission")
+                    appendLine("appops set $packageName ${permission.removePrefix("android.permission.")} allow 2>/dev/null")
+                }
+                appendLine("exit")
+            }
+            val ok = runCatching {
+                val process = Runtime.getRuntime().exec(arrayOf("su", "-c", script))
+                process.waitFor() == 0
+            }.getOrDefault(false)
+            runOnUiThread {
+                refreshStatus()
+                Toast.makeText(
+                    this,
+                    if (ok) "Root 授权命令已执行，请核对权限状态" else "本机无可用 Root（或拒绝授权），请用应用详情或 ADB 方式",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }.start()
     }
 
     private fun permissionLabel(permission: String): String = when (permission) {

@@ -193,6 +193,7 @@ object VoiceRelayClient {
         durationSeconds: Double,
         simSlot: Int? = null,
         receivedAtIso: String? = null,
+        subscriptionId: Int? = null,
     ): Pair<String, String> {
         val idempotencyKey = voiceAudioIdempotencyKey(recording.audioBytes)
         val payload = JSONObject()
@@ -206,7 +207,10 @@ object VoiceRelayClient {
             .put("audio_base64", Base64.getEncoder().encodeToString(recording.audioBytes))
             .put(
                 "metadata",
-                JSONObject().put("capture_mode", "android_app").put("source", recording.sourceLabel),
+                JSONObject()
+                    .put("capture_mode", "android_app")
+                    .put("source", recording.sourceLabel)
+                    .apply { if (subscriptionId != null) put("subscription_id", subscriptionId) },
             )
         val slot = normalizeSimSlot(simSlot)
         if (slot != null) payload.put("sim_slot", slot)
@@ -220,6 +224,7 @@ object VoiceRelayClient {
         durationSeconds: Double,
         simSlot: Int? = null,
         receivedAtIso: String? = null,
+        subscriptionId: Int? = null,
     ): Result<String> {
         val (payloadString, idempotencyKey) = buildPayloadJson(
             recording = recording,
@@ -227,6 +232,7 @@ object VoiceRelayClient {
             durationSeconds = durationSeconds,
             simSlot = simSlot,
             receivedAtIso = receivedAtIso,
+            subscriptionId = subscriptionId,
         )
         return uploadRawPayload(config, payloadString, idempotencyKey, recording.fileName)
     }
@@ -513,13 +519,14 @@ object SystemCallRecordingFinder {
 object VoicePolicySync {
     private val running = AtomicBoolean(false)
     @Volatile private var lastFetchAt = 0L
+    @Volatile private var lastRingFetchAt = 0L
 
     fun refreshAsync(context: Context, force: Boolean = false) {
         val appCtx = context.applicationContext
         val store = VoiceSettingsStore(appCtx)
         if (!store.isLocalEnabled()) return
         val now = System.currentTimeMillis()
-        if (!force && now - lastFetchAt < 45_000L) return
+        if (!force && now - lastFetchAt < 10_000L) return
         if (!running.compareAndSet(false, true)) return
         lastFetchAt = now
         Thread {
@@ -534,6 +541,13 @@ object VoicePolicySync {
             isDaemon = true
             start()
         }
+    }
+
+    /** Called when a ringing call was NOT matched by cached policy (or cache is stale). */
+    fun shouldRingFetch(nowMillis: Long): Boolean {
+        if (nowMillis - lastRingFetchAt < 4_000L) return false
+        lastRingFetchAt = nowMillis
+        return true
     }
 }
 
@@ -552,9 +566,10 @@ class VoiceCallReceiver : BroadcastReceiver() {
         @Suppress("DEPRECATION")
         val incomingFromIntent = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
         val simSlot = extractSlotFromIntent(intent)
+        val simSubscriptionId = extractSubscriptionFromIntent(intent)
 
         when (state) {
-            TelephonyManager.EXTRA_STATE_RINGING -> handleRinging(appCtx, store, incomingFromIntent, simSlot)
+            TelephonyManager.EXTRA_STATE_RINGING -> handleRinging(appCtx, store, incomingFromIntent, simSlot, simSubscriptionId)
             TelephonyManager.EXTRA_STATE_OFFHOOK -> handleOffhook(appCtx, store)
             TelephonyManager.EXTRA_STATE_IDLE -> handleIdle(appCtx, store)
         }
@@ -565,6 +580,7 @@ class VoiceCallReceiver : BroadcastReceiver() {
         store: VoiceSettingsStore,
         incomingFromIntent: String?,
         simSlot: Int?,
+        simSubscriptionId: Int?,
     ) {
         val now = System.currentTimeMillis()
         val caller = incomingFromIntent.orEmpty().trim()
@@ -578,6 +594,7 @@ class VoiceCallReceiver : BroadcastReceiver() {
                 policy = cachedPolicy,
                 localEnabled = store.isLocalEnabled(),
                 relayEnabled = RelaySwitch.isEnabled(appCtx),
+                simSubscriptionId = simSubscriptionId,
             )
             pendingRingToken = plan.generation
         }
@@ -590,8 +607,15 @@ class VoiceCallReceiver : BroadcastReceiver() {
             scheduleAnswer(appCtx, store, plan.generation, plan.delayMillis)
         }
 
-        val cacheStale = !store.hasCachedPolicy() || now - store.policyFetchedAtMillis() > 120_000L
-        if (cacheStale) {
+        // When cached policy says "do not answer", scripts may have JUST opened the
+        // answer window via POST /voice/window. Fetch fresh policy immediately so
+        // ringing is answered within ~0.3s instead of missing the whole call.
+        val cacheStale = !store.hasCachedPolicy() || now - store.policyFetchedAtMillis() > 30_000L
+        val shouldFetchNow = !plan.shouldAutoAnswer &&
+            store.isLocalEnabled() &&
+            RelaySwitch.isEnabled(appCtx) &&
+            VoicePolicySync.shouldRingFetch(now)
+        if (cacheStale || shouldFetchNow) {
             val ringGeneration = plan.generation
             val config = SmsRelayRuntime.config(appCtx)
             if (config != null) {
@@ -606,14 +630,20 @@ class VoiceCallReceiver : BroadcastReceiver() {
                                 guard.phase != VoiceCallPhase.ANSWER_SCHEDULED
                             val stillRinging = System.currentTimeMillis() - now < 20_000L
                             if (stillPending && stillRinging) {
-                                guard.beginRinging(
-                                    caller = caller,
-                                    simSlot = simSlot,
-                                    nowMillis = now,
-                                    policy = fresh,
-                                    localEnabled = store.isLocalEnabled(),
-                                    relayEnabled = RelaySwitch.isEnabled(appCtx),
-                                ).takeIf { it.shouldAutoAnswer }
+                                val checkNow = System.currentTimeMillis()
+                                if (fresh.shouldAutoAnswer(caller, checkNow / 1000L)) {
+                                    guard.beginRinging(
+                                        caller = caller,
+                                        simSlot = simSlot,
+                                        nowMillis = checkNow,
+                                        policy = fresh,
+                                        localEnabled = store.isLocalEnabled(),
+                                        relayEnabled = RelaySwitch.isEnabled(appCtx),
+                                        simSubscriptionId = simSubscriptionId,
+                                    ).takeIf { it.shouldAutoAnswer }
+                                } else {
+                                    null
+                                }
                             } else {
                                 null
                             }
@@ -719,6 +749,7 @@ class VoiceCallReceiver : BroadcastReceiver() {
                     context = appCtx,
                     caller = session.caller,
                     simSlot = session.simSlot,
+                    subscriptionId = session.simSubscriptionId,
                     callStartMillis = session.offhookAtMillis,
                     idleAtMillis = session.idleAtMillis,
                     durationSeconds = durationSec,
@@ -745,6 +776,15 @@ class VoiceCallReceiver : BroadcastReceiver() {
             map[key] = runCatching { extras.get(key) }.getOrNull()
         }
         return extractVoiceSimSlot(map)
+    }
+
+    private fun extractSubscriptionFromIntent(intent: Intent): Int? {
+        val extras: Bundle = intent.extras ?: return null
+        val map = HashMap<String, Any?>()
+        for (key in SmsSubscriptionHintResolver.relevantKeys()) {
+            map[key] = runCatching { extras.get(key) }.getOrNull()
+        }
+        return extractVoiceSubscriptionId(map)
     }
 
     @Synchronized

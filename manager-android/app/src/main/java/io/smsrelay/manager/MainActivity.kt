@@ -408,8 +408,9 @@ class MainActivity : AppCompatActivity() {
         loadVoiceOverview()
     }
 
-    private fun showTab(tab: Tab, preserveStatus: Boolean = true) {
+    private fun showTab(tab: Tab, preserveStatus: Boolean = true, resetScroll: Boolean = false) {
         selectedTab = tab
+        val effectiveReset = resetScroll || !preserveStatus
         dashboard?.highlightTab(tab.navLabel)
         dashboard?.configureHeader(tab.headerTitle, tab.headerSubtitle)
         val content = when (tab) {
@@ -464,7 +465,7 @@ class MainActivity : AppCompatActivity() {
                 onRefreshTokens = ::loadApiClients,
             )
         }
-        dashboard?.show(content)
+        dashboard?.show(content, pageKey = tab.name, resetScroll = effectiveReset)
         if (!preserveStatus) dashboard?.connectionText?.text = connectionLabel()
     }
 

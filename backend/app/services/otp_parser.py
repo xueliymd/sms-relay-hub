@@ -184,6 +184,27 @@ def extract_voice_code(transcript: str) -> VoiceOtpResult:
             repeat_count=1,
         )
 
+    # Many voice-OTP IVRs read the code only once, or the call recorder only
+    # captures the tail of the announcement (no "验证码" keyword). When the whole
+    # transcript contains exactly ONE plausible 4-8 digit token and no obvious
+    # phone-number / order-amount context, accept it as medium confidence so the
+    # code still enters the OTP pool for WS/HTTP scripts.
+    # Guard: if a 11-digit mainland mobile number is present, never guess digits
+    # out of it; if only one unique 4-8 digit candidate exists, use it.
+    unique_candidates = list(dict.fromkeys(candidates))
+    has_mobile_number = bool(re.search(r"(?<!\d)1[3-9]\d{9}(?!\d)", normalized))
+    if not has_mobile_number and len(unique_candidates) == 1:
+        only = unique_candidates[0]
+        # Avoid pure landline/service numbers in obvious phone-number contexts.
+        if not re.search(r"(?:电话|来电|拨打|热线|客服)\s*\D{0,4}" + re.escape(only), normalized):
+            return VoiceOtpResult(
+                code=only,
+                confidence="medium",
+                normalized_text=normalized,
+                candidates=tuple(candidates),
+                repeat_count=1,
+            )
+
     return VoiceOtpResult(
         code=None,
         confidence="low",

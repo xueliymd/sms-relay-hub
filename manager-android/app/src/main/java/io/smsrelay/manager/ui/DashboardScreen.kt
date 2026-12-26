@@ -32,6 +32,9 @@ class DashboardScreen(
     private val pageTitle = TextView(context)
     private val pageSubtitle = TextView(context)
     private val navItems = LinkedHashMap<String, NavItemViews>()
+    private val tabScrollPositions = HashMap<String, Int>()
+    private var shownKey: String? = null
+    private var pendingScrollKey: String? = null
 
     init {
         val root = LinearLayout(context).apply {
@@ -224,10 +227,32 @@ class DashboardScreen(
         }
     }
 
-    fun show(view: View) {
+    fun show(view: View, pageKey: String = "", resetScroll: Boolean = false) {
         if (content.childCount == 1 && content.getChildAt(0) === view) return
+        val currentKey = shownKey
+        if (!resetScroll && currentKey != null && currentKey == pageKey && pageKey.isNotEmpty()) {
+            findVerticalScroller(content.getChildAt(0))?.let { tabScrollPositions[pageKey] = it.scrollY }
+        }
         content.removeAllViews()
         content.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        shownKey = pageKey
+        pendingScrollKey = pageKey
+        val saved = if (!resetScroll && pageKey.isNotEmpty()) tabScrollPositions[pageKey] ?: 0 else 0
+        view.post {
+            if (pendingScrollKey == pageKey && saved > 0) {
+                findVerticalScroller(view)?.scrollTo(0, saved)
+            }
+        }
+    }
+
+    private fun findVerticalScroller(root: View?): android.widget.ScrollView? {
+        if (root is android.widget.ScrollView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findVerticalScroller(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun buildNavItem(context: Context, label: String, iconRes: Int, action: () -> Unit): NavItemViews {

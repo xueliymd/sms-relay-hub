@@ -18,6 +18,7 @@ val relayReleaseSigningConfigured = listOf(
 android {
     namespace = "io.smsrelay.collector"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
 
     buildFeatures {
         buildConfig = true
@@ -27,8 +28,8 @@ android {
         applicationId = "io.smsrelay.collector"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "1.0.36"
+        versionCode = 38
+        versionName = "1.0.37"
     }
 
     compileOptions {
