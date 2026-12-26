@@ -108,8 +108,9 @@ class RcsNotificationListenerService : NotificationListenerService() {
         if (fresh.sawFreshRedacted) RcsFallbackSettings.recordRedactedSkipped(appContext)
         if (fresh.messages.isEmpty()) return
 
-        val hintSubId = readSubscriptionHint(notification)
-        val hintSlot = readSlotHint(notification)
+        val titleHint = extracted.fallbackTitle.orEmpty()
+        val hintSubId = readSubscriptionHint(notification, sbn.groupKey)
+        val hintSlot = readSlotHint(notification, sbn.groupKey, titleHint)
         val delayMs = if (notifOnlyMode) {
             // Pure notification mode: deliver immediately (like SMSHelper mode 3), no settle wait.
             0L
@@ -233,35 +234,121 @@ class RcsNotificationListenerService : NotificationListenerService() {
         }.getOrDefault(false)
     }
 
-    private fun readSubscriptionHint(notification: Notification): Int? {
+    private fun readSubscriptionHint(notification: Notification, groupKey: String?): Int? {
         val extras = notification.extras ?: return null
-        for (key in listOf("sub_id", "subscription_id", "android.subscriptionId", "android.telephony.extra.SUBSCRIPTION_ID")) {
-            val value = runCatching { extras.get(key) as? Number }.getOrNull()?.toInt()
-            if (value != null && value >= 0) return value
+        val directKeys = listOf(
+            "sub_id", "subscription_id", "android.subscriptionId",
+            "android.telephony.extra.SUBSCRIPTION_ID", "android.telephony.extra.SUBSCRIPTION_INDEX",
+            "subscription", "subscriptionId", "subId",
+        )
+        for (key in directKeys) {
+            val value = NotificationSlotHintParser.parseNonNegativeInt(extras.get(key))
+            if (value != null) return value
         }
         for (key in extras.keySet()) {
             val lower = key.lowercase()
             if (("sub_id" in lower || "subscription" in lower || "sim_id" in lower) && "slot" !in lower) {
-                val value = runCatching { extras.get(key) as? Number }.getOrNull()?.toInt()
-                if (value != null && value >= 0) return value
+                val value = NotificationSlotHintParser.parseNonNegativeInt(extras.get(key))
+                if (value != null) return value
+            }
+        }
+        // Nested bundles / PendingIntent intent extras / deep-link URI strings
+        scanNestedForHint(extras, depth = 0)?.let { (sub, _) -> if (sub != null) return sub }
+        val piData = readPendingIntentData(notification)
+        NotificationSlotHintParser.subIdFromKeyValueText(piData)?.let { return it }
+        NotificationSlotHintParser.subIdFromKeyValueText(groupKey)?.let { return it }
+        return null
+    }
+
+    private fun readSlotHint(notification: Notification, groupKey: String?, title: String): Int? {
+        val extras = notification.extras ?: return null
+        val directKeys = listOf(
+            "slot", "slot_index", "slot_id", "slotId", "sim_slot",
+            "android.telephony.extra.SLOT_INDEX", "phone_id", "phoneId",
+        )
+        for (key in directKeys) {
+            val value = NotificationSlotHintParser.parseNonNegativeInt(extras.get(key))
+            if (value != null) return value
+        }
+        for (key in extras.keySet()) {
+            if ("slot" in key.lowercase() || "phone_id" in key.lowercase()) {
+                val value = NotificationSlotHintParser.parseNonNegativeInt(extras.get(key))
+                if (value != null) return value
+            }
+        }
+        scanNestedForHint(extras, depth = 0)?.let { (_, slot) -> if (slot != null) return slot }
+        val piData = readPendingIntentData(notification)
+        NotificationSlotHintParser.slotFromKeyValueText(piData)?.let { return it }
+        NotificationSlotHintParser.slotFromKeyValueText(groupKey)?.let { return it }
+        // Human title hints like "卡1" / "SIM2" / "主卡"
+        NotificationSlotHintParser.slotFromTitle(title)?.let { return it }
+        // User-custom SIM display names (e.g. user named SIM1 "移动主号") matched uniquely
+        return matchActiveSubscriptionByTitle(appContext = applicationContext, title = title)
+            ?.let { (_, slot) -> slot }
+    }
+
+    private fun readPendingIntentData(notification: Notification): String? {
+        // Only public extras (never reflect on hidden framework fields blocked by Android P+).
+        val extras = notification.extras ?: return null
+        for (key in listOf("android.intent.extra.INTENT", "intent", "android.intent.extra.DATA")) {
+            val raw = extras.get(key)
+            when (raw) {
+                is String -> if (raw.isNotBlank()) return raw
+                is android.net.Uri -> return raw.toString()
             }
         }
         return null
     }
 
-    private fun readSlotHint(notification: Notification): Int? {
-        val extras = notification.extras ?: return null
-        for (key in listOf("slot", "slot_index", "android.telephony.extra.SLOT_INDEX")) {
-            val value = runCatching { extras.get(key) as? Number }.getOrNull()?.toInt()
-            if (value != null && value >= 0) return value
-        }
-        for (key in extras.keySet()) {
-            if ("slot" in key.lowercase()) {
-                val value = runCatching { extras.get(key) as? Number }.getOrNull()?.toInt()
-                if (value != null && value >= 0) return value
+    private fun scanNestedForHint(bundle: android.os.Bundle?, depth: Int): Pair<Int?, Int?>? {
+        if (bundle == null || depth > 3) return null
+        var foundSub: Int? = null
+        var foundSlot: Int? = null
+        for (key in bundle.keySet()) {
+            val lower = key.lowercase()
+            val value = bundle.get(key)
+            if (value is android.os.Bundle) {
+                val nested = scanNestedForHint(value, depth + 1)
+                if (nested != null) {
+                    if (foundSub == null && nested.first != null) foundSub = nested.first
+                    if (foundSlot == null && nested.second != null) foundSlot = nested.second
+                }
+            } else {
+                if (foundSlot == null && ("slot" in lower || "phone_id" in lower)) {
+                    foundSlot = NotificationSlotHintParser.parseNonNegativeInt(value)
+                }
+                if (foundSub == null && ("sub_id" in lower || "subscription" in lower) && "slot" !in lower) {
+                    foundSub = NotificationSlotHintParser.parseNonNegativeInt(value)
+                }
             }
         }
-        return null
+        return if (foundSub != null || foundSlot != null) foundSub to foundSlot else null
+    }
+
+    private fun matchActiveSubscriptionByTitle(appContext: Context, title: String): Pair<Int, Int>? {
+        if (title.isBlank()) return null
+        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_PHONE_STATE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return null
+        return runCatching {
+            val sm = appContext.getSystemService(android.telephony.SubscriptionManager::class.java) ?: return null
+            val active = sm.activeSubscriptionInfoList.orEmpty()
+            if (active.size < 2) return null
+            val matches = active.filter { info ->
+                val display = info.displayName?.toString()?.trim().orEmpty()
+                // Only custom display names (avoid matching generic "中国移动" on both SIMs,
+                // and only when title isn't just the sender name equal to carrierName).
+                display.length >= 2 && title != display && title.contains(display)
+            }
+            if (matches.size == 1) {
+                val s = matches[0]
+                val subId = s.subscriptionId
+                val slot = s.simSlotIndex
+                if (slot >= 0) subId to slot else null
+            } else {
+                null
+            }
+        }.getOrNull()
     }
 
     companion object {

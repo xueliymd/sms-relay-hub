@@ -40,18 +40,22 @@ class ScriptApiClient:
         self,
         base_url: str,
         script_api_token: str,
-        phone_number: str,
+        phone_number: str | None = None,
         *,
         device_id: str | None = None,
         sender: str | None = None,
         keyword: str | None = None,
+        sim_slot: int | None = None,
     ) -> None:
+        if not (phone_number and phone_number.strip()) and not device_id and sim_slot is None:
+            raise ValueError("phone_number, device_id or sim_slot is required")
         self.base_url = base_url.rstrip("/")
         self.script_api_token = script_api_token
-        self.phone_number = _normalize_phone(phone_number)
+        self.phone_number = _normalize_phone(phone_number) if phone_number else None
         self.device_id = device_id
         self.sender = sender
         self.keyword = keyword
+        self.sim_slot = sim_slot
 
     @property
     def websocket_url(self) -> str:
@@ -67,7 +71,14 @@ class ScriptApiClient:
     @property
     def claim_text_url(self) -> str:
         path = _with_path(self.base_url, "/api/v1/otp/claim.txt")
-        return f"{path}?phone_number={quote(self.phone_number)}"
+        params: list[str] = []
+        if self.phone_number:
+            params.append(f"phone_number={quote(self.phone_number)}")
+        if self.device_id:
+            params.append(f"device_id={quote(self.device_id)}")
+        if self.sim_slot is not None:
+            params.append(f"sim_slot={self.sim_slot}")
+        return f"{path}?" + "&".join(params)
 
     def auth_frame(self) -> dict[str, str]:
         return {"type": "auth", "token": self.script_api_token}
@@ -75,12 +86,16 @@ class ScriptApiClient:
     def subscription_frame(self) -> dict[str, str]:
         return build_subscription_frame(self)
 
-    def claim_payload(self) -> dict[str, str]:
-        payload: dict[str, str] = {"phone_number": self.phone_number}
+    def claim_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if self.phone_number:
+            payload["phone_number"] = self.phone_number
         for key in ("device_id", "sender", "keyword"):
             value = getattr(self, key)
             if value:
                 payload[key] = value
+        if self.sim_slot is not None:
+            payload["sim_slot"] = self.sim_slot
         return payload
 
     def authorization_headers(self) -> dict[str, str]:
@@ -162,12 +177,16 @@ class ScriptApiClient:
         return parse_otp_event(payload)
 
 
-def build_subscription_frame(client: ScriptApiClient) -> dict[str, str]:
-    frame: dict[str, str] = {"type": "subscribe", "phone_number": client.phone_number}
+def build_subscription_frame(client: ScriptApiClient) -> dict[str, Any]:
+    frame: dict[str, Any] = {"type": "subscribe"}
+    if client.phone_number:
+        frame["phone_number"] = client.phone_number
     for key in ("device_id", "sender", "keyword"):
         value = getattr(client, key)
         if value:
             frame[key] = value
+    if client.sim_slot is not None:
+        frame["sim_slot"] = client.sim_slot
     return frame
 
 

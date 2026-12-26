@@ -227,14 +227,23 @@ def _script_token_from_frame(frame: Any) -> str:
 
 
 def _subscription_from_frame(frame: Any) -> OtpSubscription:
-    if not isinstance(frame, dict) or frame.get("type") != "subscribe":
+    if not isinstance(frame, dict):
         raise ValueError("subscribe frame is required")
     phone_number = frame.get("phone_number")
-    if not isinstance(phone_number, str) or not phone_number.strip():
-        raise ValueError("phone_number is required")
+    if phone_number is not None and not isinstance(phone_number, str):
+        raise ValueError("phone_number must be a string")
+    if isinstance(phone_number, str):
+        phone_number = phone_number.strip() or None
     device_id = frame.get("device_id")
     if device_id is not None:
-        device_id = str(UUID(str(device_id)))
+        if not isinstance(device_id, str) or not device_id.strip():
+            raise ValueError("device_id must be a non-empty UUID string")
+        device_id = str(UUID(device_id.strip()))
+    sim_slot = frame.get("sim_slot")
+    if sim_slot is not None and (
+        isinstance(sim_slot, bool) or not isinstance(sim_slot, int) or sim_slot < 0
+    ):
+        raise ValueError("sim_slot must be a non-negative integer")
     sender = frame.get("sender")
     keyword = frame.get("keyword")
     if sender is not None and not isinstance(sender, str):
@@ -244,6 +253,7 @@ def _subscription_from_frame(frame: Any) -> OtpSubscription:
     return OtpSubscription(
         phone_number=phone_number,
         device_id=device_id,
+        sim_slot=sim_slot,
         sender=sender,
         keyword=keyword,
     )
@@ -323,13 +333,16 @@ async def otp_websocket(websocket: WebSocket) -> None:
             await websocket.send_json({"type": "error", "code": "invalid_subscription", "message": str(exc)})
             await websocket.close(code=1008)
             return
+        subscribed_payload: dict[str, Any] = {
+            "type": "subscribed",
+            "phone_number": subscription.phone_number,
+            "device_id": subscription.device_id,
+            "server_time": datetime.now(timezone.utc).isoformat(),
+        }
+        if subscription.sim_slot is not None:
+            subscribed_payload["sim_slot"] = subscription.sim_slot
         await otp_broker.add(
-            websocket, subscription, script_token=token, subscribed_frame={
-                "type": "subscribed",
-                "phone_number": subscription.phone_number,
-                "device_id": subscription.device_id,
-                "server_time": datetime.now(timezone.utc).isoformat(),
-            },
+            websocket, subscription, script_token=token, subscribed_frame=subscribed_payload,
         )
         while True:
             try:
@@ -2072,26 +2085,42 @@ async def ingest(request: Request, authorization: str | None = Header(default=No
 @router.post("/otp/claim")
 async def claim_otp(
     request: Request,
-    payload: dict[str, Any],
+    payload: dict[str, Any] | None = Body(default=None),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     _authenticate_script_token(_script_token_from_authorization(authorization), _client_ip(request))
-    raw_phone_number = payload.get("phone_number")
-    if not isinstance(raw_phone_number, str) or not raw_phone_number.strip():
-        raise RelayError(422, "phone_number_required", "phone_number is required for OTP claim")
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise RelayError(422, "invalid_claim_filter", "Request body must be a JSON object")
+    raw_phone = payload.get("phone_number")
+    raw_device = payload.get("device_id")
+    raw_slot = payload.get("sim_slot")
+    has_phone = isinstance(raw_phone, str) and bool(raw_phone.strip())
+    has_device = isinstance(raw_device, str) and bool(raw_device.strip())
+    has_slot = isinstance(raw_slot, int) and not isinstance(raw_slot, bool) and raw_slot >= 0
+    if not has_phone and not has_device and not has_slot:
+        raise RelayError(
+            422,
+            "phone_number_required",
+            "phone_number, device_id or sim_slot is required for OTP claim",
+        )
     try:
         filters = _subscription_from_frame({**payload, "type": "subscribe"})
     except (TypeError, ValueError) as exc:
-        raise RelayError(422, "invalid_claim_filter", "phone_number, device_id, sender or keyword is invalid") from exc
+        raise RelayError(422, "invalid_claim_filter", "phone_number, device_id, sim_slot, sender or keyword is invalid") from exc
     try:
         otp = await asyncio.to_thread(
             store.claim,
             device_id=UUID(filters.device_id) if filters.device_id else None,
             phone_number=filters.phone_number,
+            sim_slot=filters.sim_slot,
             sender=filters.sender,
             keyword=filters.keyword,
         )
-    except (LookupError, ValueError) as exc:
+    except ValueError as exc:
+        raise RelayError(422, "invalid_claim_filter", str(exc)) from exc
+    except LookupError as exc:
         raise RelayError(404, "otp_not_available", "No available OTP matched the filters") from exc
     message = await asyncio.to_thread(store.get_message, otp.message_id)
     if not message:
@@ -2102,7 +2131,11 @@ async def claim_otp(
         "code": otp.code,
         "sender": message.sender,
         "message_id": str(message.id),
+        "device_id": str(message.device_id),
+        "phone_number": message.receiving_phone,
+        "sim_slot": message.sim_slot,
         "created_at": message.created_at.isoformat(),
+        "received_at": message.received_at.isoformat(),
         "expires_at": otp.expires_at.isoformat(),
     }
 
@@ -2114,24 +2147,36 @@ async def claim_otp_text(
     sender: str | None = None,
     keyword: str | None = None,
     device_id: UUID | None = None,
+    sim_slot: int | None = None,
     authorization: str | None = Header(default=None),
 ) -> PlainTextResponse:
     _authenticate_script_token(_script_token_from_authorization(authorization), _client_ip(request))
-    if not isinstance(phone_number, str) or not phone_number.strip():
-        raise RelayError(422, "phone_number_required", "phone_number is required for OTP claim")
-    try:
-        phone_number = normalize_phone_number(phone_number)
-    except ValueError as exc:
-        raise RelayError(422, "invalid_claim_filter", "phone_number is invalid") from exc
+    has_phone = isinstance(phone_number, str) and bool(phone_number.strip())
+    if not has_phone and device_id is None and sim_slot is None:
+        raise RelayError(
+            422,
+            "phone_number_required",
+            "phone_number, device_id or sim_slot is required for OTP claim",
+        )
+    if has_phone and phone_number is not None:
+        try:
+            phone_number = normalize_phone_number(phone_number)
+        except ValueError as exc:
+            raise RelayError(422, "invalid_claim_filter", "phone_number is invalid") from exc
+    if sim_slot is not None and sim_slot < 0:
+        raise RelayError(422, "invalid_claim_filter", "sim_slot must be a non-negative integer")
     try:
         otp = await asyncio.to_thread(
             store.claim,
             device_id=device_id,
-            phone_number=phone_number,
+            phone_number=phone_number if has_phone else None,
+            sim_slot=sim_slot,
             sender=sender,
             keyword=keyword,
         )
-    except (LookupError, ValueError) as exc:
+    except ValueError as exc:
+        raise RelayError(422, "invalid_claim_filter", str(exc)) from exc
+    except LookupError as exc:
         raise RelayError(404, "otp_not_available", "No available OTP matched the filters") from exc
     message = await asyncio.to_thread(store.get_message, otp.message_id)
     if message is not None:

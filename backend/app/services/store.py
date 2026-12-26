@@ -2082,6 +2082,7 @@ class RelayStore:
                 "message_id": str(message.id),
                 "device_id": str(message.device_id),
                 "phone_number": message.receiving_phone,
+                "sim_slot": message.sim_slot,
                 "sender": message.sender,
                 "body": message.body,
                 "code": otp.code,
@@ -2096,18 +2097,21 @@ class RelayStore:
         otp_id: UUID,
         message_id: UUID,
         delivery_token: str,
-        phone_number: str,
+        phone_number: str | None = None,
         device_id: str | None = None,
         sender: str | None = None,
         keyword: str | None = None,
+        sim_slot: int | None = None,
     ) -> dict[str, Any] | None:
         """Atomically exclude HTTP/other WS consumers before sending one OTP.
 
-        Return freshly loaded data, not an earlier event's code or phone. The
-        transaction ends before any network I/O. A crash leaves 'delivering'
-        unavailable until its original expiry rather than risking redelivery.
+        Phone matching rule:
+        - Exact tier: message.receiving_phone matches phone_number.
+        - Fallback tier (only when exact tier doesn't apply): message has no resolved
+          receiving phone (未设置) AND belongs to a device bound to phone_number
+          (or to explicit device_id when device_id is given).
         """
-        normalized_phone = normalize_phone_number(phone_number)
+        normalized_phone = normalize_phone_number(phone_number) if phone_number else None
         with self.lock:
             with self.session_factory.begin() as session:
                 self._begin_write_transaction(session)
@@ -2121,7 +2125,6 @@ class RelayStore:
                         OtpModel.status == "available",
                         OtpModel.expires_at > now,
                         MessageModel.redacted.is_(False),
-                        MessageModel.receiving_identity_status == "resolved",
                     )
                 )
                 if self.is_postgres:
@@ -2131,9 +2134,30 @@ class RelayStore:
                     return None
                 otp_model, message_model = row
                 message = self._message_from_model(message_model)
-                if message.receiving_phone is None or normalize_phone_number(message.receiving_phone) != normalized_phone:
+
+                phone_ok = False
+                if normalized_phone is not None:
+                    if message.receiving_phone is not None:
+                        phone_ok = normalize_phone_number(message.receiving_phone) == normalized_phone
+                    else:
+                        # Fallback: SMS with unresolved receiving phone (未设置) on a device
+                        # bound to this number. Voice transcripts (source=voice_call) keep
+                        # strict slot isolation and never fall back across SIMs.
+                        if message.source == "voice_call":
+                            phone_ok = False
+                        elif device_id is not None:
+                            phone_ok = str(message.device_id) == device_id
+                        else:
+                            bound_ids = self._device_ids_bound_to_phone(session, normalized_phone)
+                            phone_ok = str(message.device_id) in bound_ids
+                else:
+                    phone_ok = True
+
+                if not phone_ok:
                     return None
                 if device_id is not None and str(message.device_id) != device_id:
+                    return None
+                if sim_slot is not None and message.sim_slot != sim_slot:
                     return None
                 if sender and sender.casefold() not in message.sender.casefold():
                     return None
@@ -2155,7 +2179,8 @@ class RelayStore:
                     "otp_id": str(otp.id),
                     "message_id": str(message.id),
                     "device_id": str(message.device_id),
-                    "phone_number": normalized_phone,
+                    "phone_number": message.receiving_phone if message.receiving_phone is not None else normalized_phone,
+                    "sim_slot": message.sim_slot,
                     "sender": message.sender,
                     "code": otp.code,
                     "created_at": message.created_at.isoformat(),
@@ -2181,6 +2206,13 @@ class RelayStore:
                         claimed_at=now if delivered else None,
                     )
                 )
+                if delivered:
+                    session.execute(
+                        update(MessageModel)
+                        .where(MessageModel.id.in_(select(OtpModel.message_id).where(OtpModel.id == str(otp_id))))
+                        .where(MessageModel.read_at.is_(None))
+                        .values(read_at=now)
+                    )
                 success = cast(CursorResult[Any], changed).rowcount == 1
                 if success:
                     self._audit(session, "access_code.claimed" if delivered else "access_code.delivery_failed", otp_id, {"transport": "websocket"})
@@ -2289,6 +2321,41 @@ class RelayStore:
                 )
                 return len(ids)
 
+    def bound_device_ids_for_phone(self, phone_number: str) -> frozenset[str]:
+        """Distinct device_ids that currently have this phone bound in SIM profiles."""
+        try:
+            normalized = normalize_phone_number(phone_number)
+        except ValueError:
+            return frozenset()
+        with self.session_factory() as session:
+            return frozenset(self._device_ids_bound_to_phone(session, normalized))
+
+    def device_is_bound_to_phone(self, device_id: str, phone_number: str) -> bool:
+        """True when this device has a SIM profile whose phone equals phone_number."""
+        try:
+            normalized = normalize_phone_number(phone_number)
+            did = UUID(str(device_id))
+        except (ValueError, TypeError):
+            return False
+        with self.session_factory() as session:
+            bound = self._device_ids_bound_to_phone(session, normalized)
+            return str(did) in bound
+
+    def _device_ids_bound_to_phone(self, session: Session, normalized_phone: str) -> list[str]:
+        """Return distinct device_ids that have a SIM profile bound to this phone."""
+        rows = session.scalars(
+            select(DeviceSimProfileModel).where(
+                DeviceSimProfileModel.phone_number_nonce.is_not(None),
+                DeviceSimProfileModel.phone_number_ciphertext.is_not(None),
+            )
+        ).all()
+        bound: list[str] = []
+        for profile in rows:
+            phone = self._profile_phone(profile)
+            if phone is not None and phone == normalized_phone and profile.device_id not in bound:
+                bound.append(profile.device_id)
+        return bound
+
     def claim(
         self,
         *,
@@ -2296,48 +2363,93 @@ class RelayStore:
         phone_number: str | None = None,
         sender: str | None = None,
         keyword: str | None = None,
+        sim_slot: int | None = None,
     ) -> Otp:
+        """Atomically claim the newest matching available OTP.
+
+        Priority:
+        1. Exact phone match (resolved receiving_phone == phone_number).
+        2. Fallback: only when (1) finds nothing, claim the newest OTP whose
+           receiving phone is still 未设置 on the device(s) bound to phone_number
+           (or on explicit device_id). Consumed OTPs are marked claimed and their
+           source messages marked read so they are never handed out twice.
+        """
+        has_phone = phone_number is not None and bool(str(phone_number).strip())
+        if not has_phone and device_id is None and sim_slot is None:
+            raise ValueError("phone_number, device_id or sim_slot is required")
+        normalized = normalize_phone_number(str(phone_number)) if has_phone and phone_number else None
         with self.lock:
             with self.session_factory.begin() as session:
                 self._begin_write_transaction(session)
                 now = utc_now()
                 self._cleanup_otps(session, now)
-                statement = (
-                    select(OtpModel, MessageModel)
-                    .join(MessageModel, MessageModel.id == OtpModel.message_id)
-                    .where(OtpModel.status == "available", OtpModel.expires_at > now)
-                    .order_by(MessageModel.created_at.desc(), OtpModel.created_at.desc())
-                )
-                if device_id:
-                    statement = statement.where(MessageModel.device_id == str(device_id))
-                if phone_number:
-                    normalized = normalize_phone_number(phone_number)
-                    statement = statement.where(
-                        MessageModel.receiving_phone_lookup_hash
-                        == self.crypto.lookup_digest(normalized, "receiving-phone:v1")
+
+                base_conditions = [
+                    OtpModel.status == "available",
+                    OtpModel.expires_at > now,
+                    MessageModel.redacted.is_(False),
+                ]
+                if device_id is not None:
+                    base_conditions.append(MessageModel.device_id == str(device_id))
+                if sim_slot is not None:
+                    base_conditions.append(MessageModel.sim_slot == sim_slot)
+
+                tiers: list[list[Any]] = []
+                if normalized is not None:
+                    # Tier 1: exact receiving_phone match
+                    tiers.append(
+                        base_conditions
+                        + [MessageModel.receiving_phone_lookup_hash == self.crypto.lookup_digest(normalized, "receiving-phone:v1")]
                     )
-                if self.is_postgres:
-                    statement = statement.with_for_update(skip_locked=True, of=OtpModel)
-                matching: list[tuple[OtpModel, MessageModel, Message]] = []
-                for otp_model, message_model in session.execute(statement).all():
-                    message = self._message_from_model(message_model)
-                    if sender and sender.casefold() not in message.sender.casefold():
-                        continue
-                    if keyword and keyword.lower() not in (message.body or "").lower():
-                        continue
-                    matching.append((otp_model, message_model, message))
-                for otp_model, message_model, message in matching:
-                    changed = session.execute(
-                        update(OtpModel)
-                        .where(OtpModel.id == otp_model.id, OtpModel.status == "available", OtpModel.expires_at > now)
-                        .values(status="claimed", claimed_at=now, delivery_token=None)
-                        .execution_options(synchronize_session=False)
+                    # Tier 2: unresolved (未设置) messages on device(s) bound to this phone
+                    bound_ids = [str(device_id)] if device_id is not None else self._device_ids_bound_to_phone(session, normalized)
+                    if bound_ids:
+                        tiers.append(
+                            base_conditions
+                            + [
+                                MessageModel.device_id.in_(bound_ids),
+                                MessageModel.receiving_phone_lookup_hash.is_(None),
+                                MessageModel.source != "voice_call",
+                            ]
+                        )
+                else:
+                    # No phone_number given: newest on the target device / sim_slot (resolved or not)
+                    tiers.append(list(base_conditions))
+
+                for conditions in tiers:
+                    statement = (
+                        select(OtpModel, MessageModel)
+                        .join(MessageModel, MessageModel.id == OtpModel.message_id)
+                        .where(*conditions)
+                        .order_by(
+                            MessageModel.created_at.desc(),
+                            MessageModel.received_at.desc(),
+                            OtpModel.created_at.desc(),
+                        )
+                        .limit(100)
                     )
-                    if cast(CursorResult[Any], changed).rowcount != 1:
-                        continue
-                    session.refresh(otp_model)
-                    self._audit(session, "access_code.claimed", otp_model.id, {"transport": "http"})
-                    return self._otp_from_model(otp_model)
+                    if self.is_postgres:
+                        statement = statement.with_for_update(skip_locked=True, of=OtpModel)
+                    for otp_model, message_model in session.execute(statement).all():
+                        message = self._message_from_model(message_model)
+                        if sender and sender.casefold() not in message.sender.casefold():
+                            continue
+                        if keyword and keyword.lower() not in (message.body or "").lower():
+                            continue
+                        changed = session.execute(
+                            update(OtpModel)
+                            .where(OtpModel.id == otp_model.id, OtpModel.status == "available", OtpModel.expires_at > now)
+                            .values(status="claimed", claimed_at=now, delivery_token=None)
+                            .execution_options(synchronize_session=False)
+                        )
+                        if cast(CursorResult[Any], changed).rowcount != 1:
+                            continue
+                        if message_model.read_at is None:
+                            message_model.read_at = now
+                        session.flush()
+                        session.refresh(otp_model)
+                        self._audit(session, "access_code.claimed", otp_model.id, {"transport": "http"})
+                        return self._otp_from_model(otp_model)
         raise LookupError("otp_not_available")
 
     def run_retention(self, retention_days: int) -> int:

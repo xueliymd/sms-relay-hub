@@ -315,16 +315,16 @@ def test_bearer_ingest_is_idempotent_and_claimable(client: TestClient) -> None:
     ).status_code == 404
 
 
-def test_script_claim_requires_phone_number(client: TestClient) -> None:
+def test_script_claim_requires_phone_device_or_slot(client: TestClient) -> None:
     api_token = create_claim_client(client)
-    response = client.post(
-        "/api/v1/otp/claim",
-        json={},
-        headers={"Authorization": f"Bearer {api_token}"},
-    )
-
-    assert response.status_code == 422
-    assert response.json()["error"]["code"] == "phone_number_required"
+    for body in ({}, {"phone_number": ""}, {"device_id": "not-a-uuid"}, {"sim_slot": -1}):
+        response = client.post(
+            "/api/v1/otp/claim",
+            json=body,
+            headers={"Authorization": f"Bearer {api_token}"},
+        )
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] in ("phone_number_required", "invalid_claim_filter")
 
 
 def test_invalid_script_auth_is_locked_after_five_failures(client: TestClient) -> None:

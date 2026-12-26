@@ -18,15 +18,27 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class OtpSubscription:
-    phone_number: str
+    phone_number: str | None = None
     device_id: str | None = None
     sender: str | None = None
     keyword: str | None = None
+    sim_slot: int | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "phone_number", normalize_phone_number(self.phone_number))
-        if self.device_id is not None:
-            object.__setattr__(self, "device_id", str(self.device_id))
+        normalized_phone = None
+        if self.phone_number is not None and str(self.phone_number).strip():
+            normalized_phone = normalize_phone_number(str(self.phone_number))
+        object.__setattr__(self, "phone_number", normalized_phone)
+        if normalized_phone is None and self.device_id is None and self.sim_slot is None:
+            raise ValueError("phone_number, device_id or sim_slot is required")
+        if self.device_id is not None and str(self.device_id).strip():
+            object.__setattr__(self, "device_id", str(self.device_id).strip())
+        else:
+            object.__setattr__(self, "device_id", None)
+        if self.sim_slot is not None and (
+            isinstance(self.sim_slot, bool) or not isinstance(self.sim_slot, int) or self.sim_slot < 0
+        ):
+            raise ValueError("sim_slot must be a non-negative integer")
         if self.sender is not None:
             normalized_sender = self.sender.strip()
             object.__setattr__(self, "sender", normalized_sender or None)
@@ -34,19 +46,39 @@ class OtpSubscription:
             normalized_keyword = self.keyword.strip()
             object.__setattr__(self, "keyword", normalized_keyword or None)
 
-    def matches(self, event: dict[str, Any]) -> bool:
-        raw_phone = event.get("phone_number")
-        if not isinstance(raw_phone, str):
-            return False
-        # 事件里的号码来自消息路由字段，历史消息可能仍是 E.164 统一之前
-        # 的裸 11 位，所以比较前两侧都规范化。
-        try:
-            event_phone = normalize_phone_number(raw_phone)
-        except ValueError:
-            return False
-        if event_phone != self.phone_number:
-            return False
+    def matches(
+        self,
+        event: dict[str, Any],
+        *,
+        bound_device_ids: frozenset[str] | None = None,
+    ) -> bool:
         if self.device_id is not None and str(event.get("device_id")) != self.device_id:
+            return False
+        if self.phone_number is not None:
+            raw_phone = event.get("phone_number")
+            if isinstance(raw_phone, str):
+                # 事件里的号码来自消息路由字段，历史消息可能仍是 E.164 统一之前
+                # 的裸 11 位，所以比较前两侧都规范化。
+                try:
+                    event_phone = normalize_phone_number(raw_phone)
+                except ValueError:
+                    return False
+                if event_phone != self.phone_number:
+                    return False
+            elif raw_phone is None:
+                # 未设置（卡槽未知）的兜底匹配：纯内存判断，由 broker 预先在 worker 线程查好设备绑定列表。
+                # 语音通话转写不参与跨卡槽兜底，避免把卡2的语音验证码推给卡1脚本。
+                if event.get("source") == "voice_call":
+                    return False
+                device_id = event.get("device_id")
+                if device_id is None:
+                    return False
+                if self.device_id is None:
+                    if bound_device_ids is None or str(device_id) not in bound_device_ids:
+                        return False
+            else:
+                return False
+        if self.sim_slot is not None and event.get("sim_slot") != self.sim_slot:
             return False
         sender = str(event.get("sender", ""))
         if self.sender is not None and self.sender.casefold() not in sender.casefold():
@@ -132,8 +164,21 @@ class OtpWebSocketBroker:
             return False
         async with self._lock:
             connections = list(self._connections.values())
+        bound_cache: dict[str, frozenset[str]] = {}
         for connection in connections:
-            if not connection.subscription.matches(event):
+            sub = connection.subscription
+            bound_ids: frozenset[str] | None = None
+            if (
+                sub.phone_number is not None
+                and sub.device_id is None
+                and event.get("phone_number") is None
+            ):
+                if sub.phone_number not in bound_cache:
+                    bound_cache[sub.phone_number] = await asyncio.to_thread(
+                        store.bound_device_ids_for_phone, sub.phone_number
+                    )
+                bound_ids = bound_cache[sub.phone_number]
+            if not sub.matches(event, bound_device_ids=bound_ids):
                 continue
             async with connection.delivery_lock:
                 async with self._lock:
@@ -149,7 +194,8 @@ class OtpWebSocketBroker:
                 reserving = asyncio.create_task(asyncio.to_thread(
                     store.reserve_otp_delivery, otp_id=otp_id, message_id=message_id,
                     delivery_token=delivery_token, phone_number=subscription.phone_number,
-                    device_id=subscription.device_id, sender=subscription.sender, keyword=subscription.keyword,
+                    device_id=subscription.device_id, sim_slot=subscription.sim_slot,
+                    sender=subscription.sender, keyword=subscription.keyword,
                 ))
                 try:
                     payload = await asyncio.shield(reserving)

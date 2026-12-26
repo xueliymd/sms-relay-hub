@@ -254,13 +254,17 @@ Root 模块默认使用 HTTP；也可在模块控制台选择 WebSocket 或 MQTT
 ### 脚本取码流程
 
 1. 设备把新短信上报后，服务端解析出验证码并创建独立的 OTP `id`；OTP 的 `message_id` 只用于关联来源短信记录，不需要脚本提交或展示短信正文。
-2. 正常取码使用 `/api/v1/ws/otp`：先发送 `{"type":"auth","token":"脚本 API 令牌"}`，再发送 `{"type":"subscribe","phone_number":"+8613800138000"}`。平台只推送订阅后新产生并匹配的验证码，不发送短信正文。
-3. 断线重连后可以调用一次 `POST /api/v1/otp/claim` 补取，`Authorization: Bearer ...` 使用同一个脚本 API 令牌；请求必须提供 `phone_number`，设备 ID 不要求填写。服务端按入库时间倒序领取最新的匹配记录，返回 `code`、`otp_id`、`message_id`、`created_at` 和 `expires_at`。
-4. Claim 的手机号是必填范围，设备、发送方和正文关键词是可选筛选条件；发送方和关键词均为不区分大小写的包含匹配。没有可用记录时返回 `404 otp_not_available`，缺少手机号时返回 `422 phone_number_required`。
-5. 更旧但仍有效的 OTP 不会因领取最新一条而被批量删除，所以脚本不能持续轮询 Claim。在线时保持 WebSocket；断线恢复只 Claim 一次，并由客户端按 `otp_id`/`created_at` 去重过滤。
-6. 可用 OTP 到期立即清理；成功领取的 OTP 保留 24 小时后清理。领取动作只代表服务端已完成原子选择并返回响应，不等待脚本额外回执，也不需要 ACK 接口。
-7. WebSocket 首帧认证和首次手机号订阅分别有 10 秒超时；订阅后 3 分钟没有客户端活动会自动断开。每条控制帧限制为 8 KiB，只允许一次订阅，客户端应在 3 分钟内发送应用层 `{"type":"ping"}` 保持连接；仓库中的合宙和 Python 客户端默认每 25 秒发送一次。
-8. 连续使用无效脚本令牌的同一 IP 达到 5 次后会暂时锁定脚本认证；快捷指令、Android 和 Root 的设备上报认证不经过这个脚本令牌锁定。
+2. 正常取码使用 `/api/v1/ws/otp`：先发送 `{"type":"auth","token":"脚本 API 令牌"}`，再发送 `{"type":"subscribe","phone_number":"+8613800138000"}`（也可改为只传 `device_id`，或附加 `sim_slot`）。平台只推送订阅后新产生并匹配的验证码，不发送短信正文。
+3. **按手机号匹配规则（精确优先 + 绑定设备兜底，1.2.15 起）**：
+   - **第一优先（精确匹配）**：短信已识别出卡槽/接收手机号（`receiving_phone`）时，严格按 `phone_number` 匹配；卡 2 已识别的码绝不会推给卡 1 的脚本。
+   - **第二优先（模式三 / 未设置兜底）**：当精确匹配暂时没有可取码时，平台自动查找**绑定了该 `phone_number` 的设备**（`device_sim_profiles` 中保存过该号码的设备；若订阅同时指定 `device_id` 则限定该设备），从这些设备里取**最新一条接收号码仍为「未设置」的验证码短信**推送给脚本或供领取。这专门解决模式三（纯通知直收）分不清卡槽导致永远「待领取」的问题。
+   - 其他设备上的「未设置」短信不会被该号码领走；语音通话转写记录（`source=voice_call`）保持严格卡槽隔离、不参与跨卡槽兜底（只传 `device_id` 且不加 `phone_number` 时仍可领取）。只传 `device_id`（不传 `phone_number`）时，直接取该设备最新一条可用验证码（含「未设置」）。
+4. 断线重连或纯轮询可调用 `POST /api/v1/otp/claim`（JSON：`{"phone_number":"..."}` 或 `{"device_id":"..."}`），以及 `GET /api/v1/otp/claim.txt?phone_number=...`（或 `?device_id=...`），`Authorization: Bearer ...` 使用同一个脚本 API 令牌。服务端按精确优先、兜底其次和入库时间倒序原子领取最新匹配记录，返回 `code`、`otp_id`、`message_id`、`device_id`、`sim_slot`、`created_at`、`expires_at`。
+5. `phone_number`、`device_id`、`sim_slot` 至少传一个（都不传返回 `422 phone_number_required`）；`sender` 和 `keyword` 是可选的不区分大小写包含匹配筛选条件。没有可用记录时返回 `404 otp_not_available`。
+6. 更旧但仍有效的 OTP 不会因领取最新一条而被批量删除，所以脚本不能持续轮询 Claim。在线时保持 WebSocket；断线恢复只 Claim 一次，并由客户端按 `otp_id`/`created_at` 去重过滤。
+7. 可用 OTP 到期立即清理；成功领取的 OTP 保留 24 小时后清理。无论 WebSocket 成功投递还是 HTTP Claim 成功，平台都会自动把该取码记录标为「已领取（已消耗）」并把来源短信标为「已读」，无需脚本额外回执或 ACK 接口，后台「消息」与「取码记录」约 2 秒内同步显示。
+8. WebSocket 首帧认证和首次手机号订阅分别有 10 秒超时；订阅后 3 分钟没有客户端活动会自动断开。每条控制帧限制为 8 KiB，只允许一次订阅，客户端应在 3 分钟内发送应用层 `{"type":"ping"}` 保持连接；仓库中的合宙和 Python 客户端默认每 25 秒发送一次。
+9. 连续使用无效脚本令牌的同一 IP 达到 5 次后会暂时锁定脚本认证；快捷指令、Android 和 Root 的设备上报认证不经过这个脚本令牌锁定。
 | `POST` | `/api/v1/admin/retention/run` | `X-Admin-Token` | 立即执行保留清理 |
 
 所有错误统一为 `{"error":{"code":"...","message":"..."}}`。设备密钥和 API Client Token 只在创建或轮换响应中显示一次，不会出现在列表接口。
