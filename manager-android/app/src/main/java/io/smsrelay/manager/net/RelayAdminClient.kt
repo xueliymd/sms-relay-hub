@@ -195,6 +195,21 @@ class RelayAdminClient(
     fun deleteSimProfile(token: String, deviceId: String, slot: Int) =
         executeNoContent(adminWriteRequest("/api/v1/admin/devices/$deviceId/sim-profiles/$slot", token, "DELETE", null))
 
+    /** 生成设备配置二维码（5 分钟有效、单次兑换，不含长期密钥）。 */
+    fun createEnrollmentQr(token: String, deviceId: String): EnrollmentQrData {
+        val json = executeObject(
+            adminWriteRequest("/api/v1/admin/devices/$deviceId/enrollment-qr", token, "POST", "{}"),
+        )
+        val deviceJson = json.requiredObject("device")
+        return EnrollmentQrData(
+            qrText = json.requiredString("qr_text"),
+            expiresAt = json.requiredString("expires_at"),
+            ttlSeconds = json.optInt("ttl_seconds", 300),
+            deviceName = deviceJson.optString("name").ifBlank { "设备" },
+            clientType = deviceJson.optString("client_type"),
+        )
+    }
+
     /** 标记消息已读/未读，返回最新的 read_at（未读为 null）。 */
     fun setMessageRead(token: String, messageId: String, read: Boolean): String? =
         executeObject(
@@ -515,6 +530,14 @@ internal object RelayJson {
         }
     }
 }
+
+data class EnrollmentQrData(
+    val qrText: String,
+    val expiresAt: String,
+    val ttlSeconds: Int,
+    val deviceName: String,
+    val clientType: String,
+)
 
 private fun JSONObject.requiredString(key: String): String = getString(key).takeIf { it.isNotBlank() }
     ?: throw JSONException(key + " is required")

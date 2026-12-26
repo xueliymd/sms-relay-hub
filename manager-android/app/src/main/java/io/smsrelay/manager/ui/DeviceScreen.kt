@@ -28,6 +28,7 @@ class DeviceScreen(
     private val onPurge: (AdminDevice) -> Unit,
     private val onSimEdit: (AdminDevice, SimProfile) -> Unit,
     private val onSimDelete: (AdminDevice, SimProfile) -> Unit,
+    private val onEnrollmentQr: (AdminDevice) -> Unit = {},
     private val commands: Map<String, List<DeviceCommand>> = emptyMap(),
     private val onSendCommand: (AdminDevice, String) -> Unit = { _, _ -> },
     private val onRefreshCommands: (AdminDevice) -> Unit = {},
@@ -157,6 +158,10 @@ class DeviceScreen(
 
             if (device.active) {
                 card.addMatch(
+                    actionButton(context, "生成配置二维码（5分钟有效）") { onEnrollmentQr(device) },
+                    topMarginDp = 12,
+                )
+                card.addMatch(
                     buttonRow(
                         context,
                         secondaryButton(context, "轮换凭据") { onRotate(device) }.apply {
@@ -166,7 +171,7 @@ class DeviceScreen(
                             contentDescription = "撤销设备（可恢复）"
                         },
                     ),
-                    topMarginDp = 12,
+                    topMarginDp = 8,
                 )
                 card.addMatch(
                     bodyText(context, "轮换后旧凭据立即失效；撤销后设备停用但可恢复。").apply { textSize = 12f },

@@ -1179,7 +1179,11 @@ class RelayStore:
                     .where(DeviceSimProfileModel.device_id == str(device_id))
                     .order_by(DeviceSimProfileModel.slot_index)
                 ).all()
-                return [self._sim_profile_from_model(model) for model in models]
+                return [
+                    self._sim_profile_from_model(model)
+                    for model in models
+                    if not self._is_cleared_manual_sim_profile(model)
+                ]
 
     def get_sim_profile(self, device_id: UUID, slot_index: int) -> DeviceSimProfile | None:
         with self.session_factory() as session:
@@ -1191,7 +1195,20 @@ class RelayStore:
                     DeviceSimProfileModel.slot_index == slot_index,
                 )
             )
-            return self._sim_profile_from_model(model) if model else None
+            if model is None or self._is_cleared_manual_sim_profile(model):
+                return None
+            return self._sim_profile_from_model(model)
+
+    @staticmethod
+    def _is_cleared_manual_sim_profile(model: DeviceSimProfileModel) -> bool:
+        # Deleted SIM bindings keep a tombstone row (source='manual', no phone)
+        # so historical SMS metadata cannot auto-recreate the mapping on next
+        # list_sim_profiles() read. A later manual upsert restores the row.
+        return (
+            model.source == "manual"
+            and model.phone_number_ciphertext is None
+            and model.phone_number_nonce is None
+        )
 
     def upsert_sim_profile(
         self,
@@ -1263,7 +1280,14 @@ class RelayStore:
                 )
                 if model is None:
                     raise LookupError((device_id, slot_index))
-                session.delete(model)
+                # Tombstone instead of deleting the row: list_sim_profiles()
+                # replays historical message metadata into missing rows, which
+                # previously caused deleted phone mappings to reappear.
+                model.phone_number_nonce = None
+                model.phone_number_ciphertext = None
+                model.phone_number_key_version = None
+                model.source = "manual"
+                model.updated_at = utc_now()
                 session.flush()
                 self._reconcile_device_receiving_identities(session, device_id=device_id)
 

@@ -64,6 +64,7 @@ import io.smsrelay.manager.ui.VoiceScreen
 import io.smsrelay.manager.ui.actionButton
 import io.smsrelay.manager.ui.addCardTo
 import io.smsrelay.manager.ui.addMatch
+import io.smsrelay.manager.ui.bodyText
 import io.smsrelay.manager.ui.buttonRow
 import io.smsrelay.manager.ui.cardDivider
 import io.smsrelay.manager.ui.compactButton
@@ -448,6 +449,7 @@ class MainActivity : AppCompatActivity() {
                 onPurge = ::purgeDevice,
                 onSimEdit = ::showSimEditDialog,
                 onSimDelete = ::deleteSimMapping,
+                onEnrollmentQr = ::showEnrollmentQrDialog,
                 commands = deviceCommands,
                 onSendCommand = ::sendDeviceCommand,
                 onRefreshCommands = { device -> loadDeviceCommands(listOf(device.id)) },
@@ -1445,6 +1447,76 @@ class MainActivity : AppCompatActivity() {
                 refreshDevicesAfterOp("SIM 号码映射已删除")
             }
         }
+    }
+
+    private fun showEnrollmentQrDialog(device: AdminDevice) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(6), dp(20), 0)
+        }
+        val loading = bodyText(this, "正在向平台请求一次性配置二维码…").apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+        container.addView(loading)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("扫码配置 · ${device.name}")
+            .setView(container)
+            .setNegativeButton("关闭", null)
+            .setPositiveButton("复制扫码内容", null)
+            .showStyled()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { }
+        runAdminOp({ client, token -> client.createEnrollmentQr(token, device.id) }) { qr ->
+            if (!dialog.isShowing) return@runAdminOp
+            val bitmap = runCatching { renderQrBitmap(qr.qrText, dp(240)) }.getOrNull()
+            if (bitmap == null) {
+                loading.text = "本地绘制二维码失败，请关闭后重试。"
+                return@runAdminOp
+            }
+            container.removeAllViews()
+            val qrImage = android.widget.ImageView(this).apply {
+                setImageBitmap(bitmap)
+                adjustViewBounds = true
+            }
+            container.addView(qrImage, LinearLayout.LayoutParams(dp(250), dp(250)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(8)
+            })
+            val expiry = bodyText(
+                this,
+                "设备：${qr.deviceName} · 5 分钟内有效且只能成功使用一次。\n" +
+                    "Android 采集端：点“扫描后台二维码自动配置”（另一台手机直接扫屏幕，或截屏后从相册识别）。\n" +
+                    "Root 模块：在模块控制台扫码或粘贴扫码内容导入。\n\n${qr.qrText}",
+            ).apply { setTextIsSelectable(true) }
+            container.addView(expiry, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10)
+            })
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
+                isEnabled = true
+                setOnClickListener {
+                    copyText(qr.qrText)
+                    Toast.makeText(this@MainActivity, "扫码内容已复制", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+    private fun renderQrBitmap(text: String, sizePx: Int): android.graphics.Bitmap {
+        val matrix = com.google.zxing.qrcode.QRCodeWriter().encode(
+            text,
+            com.google.zxing.BarcodeFormat.QR_CODE,
+            sizePx,
+            sizePx,
+        )
+        val w = matrix.width
+        val h = matrix.height
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                pixels[y * w + x] = if (matrix.get(x, y)) Color.rgb(15, 23, 42) else Color.WHITE
+            }
+        }
+        return android.graphics.Bitmap.createBitmap(pixels, w, h, android.graphics.Bitmap.Config.ARGB_8888)
     }
 
     private fun toggleMessageRead(message: AdminMessage) {

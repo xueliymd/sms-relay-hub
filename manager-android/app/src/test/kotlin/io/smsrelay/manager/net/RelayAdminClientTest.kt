@@ -193,4 +193,17 @@ class RelayAdminClientTest {
         .setResponseCode(200)
         .setHeader("Content-Type", "application/json")
         .setBody(body)
+
+    @Test
+    fun createsEnrollmentQrWithAdminToken() {
+        server.enqueue(json("""{"device":{"id":"dev-1","name":"小米11","client_type":"android_app"},"qr_text":"{\"v\":1,\"type\":\"sms-relay-enroll\"}","expires_at":"2026-09-01T08:05:00Z","ttl_seconds":300}"""))
+        val qr = client.createEnrollmentQr("session-token", "dev-1")
+        val req = server.takeRequest()
+        assertEquals("/api/v1/admin/devices/dev-1/enrollment-qr", req.path)
+        assertEquals("POST", req.method)
+        assertEquals("session-token", req.getHeader("X-Admin-Token"))
+        assertEquals("小米11", qr.deviceName)
+        assertEquals(300, qr.ttlSeconds)
+        assertTrue(qr.qrText.contains("sms-relay-enroll"))
+    }
 }
