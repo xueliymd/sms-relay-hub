@@ -216,6 +216,7 @@ try {
         "deploy/UPDATE-1.2.7.md",
         "deploy/UPDATE-1.2.8.md",
         "deploy/UPDATE-1.2.9.md",
+        "deploy/UPDATE-1.2.10.md",
         "docs/WS-OTP-CONSUMPTION-2026-11-17.md",
         "docs/WEBMESSAGE-RETRY-90S-2026-11-18.md",
         "docs/GITHUB_UPLOAD.md",

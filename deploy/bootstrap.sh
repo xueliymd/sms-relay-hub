@@ -33,7 +33,7 @@ set_if_empty RELAY_DOMAIN ""
 set_if_empty HTTP_PORT 39300
 set_if_empty HTTPS_PORT 39301
 set_if_empty APP_PORT 39200
-set_if_empty PLATFORM_VERSION 1.2.9
+set_if_empty PLATFORM_VERSION 1.2.10
 set_if_empty PUBLIC_BASE_URL ""
 set_if_empty ADMIN_USERNAME admin
 set_if_empty POSTGRES_DB sms_relay

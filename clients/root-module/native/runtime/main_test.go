@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -679,7 +680,7 @@ func TestContentProviderFallsBackToDumpsysForSubscriptionSlotMapping(t *testing.
 		t.Fatalf("profiles=%+v", profiles)
 	}
 	wantCalls := [][]string{
-		{"/system/bin/content", "query", "--uri", "content://telephony/siminfo", "--user", "0", "--projection", "_id", "--sort", "_id ASC"},
+		{"/system/bin/content", "query", "--uri", "content://telephony/siminfo", "--user", "0", "--projection", "_id,sim_id,number,carrier_name"},
 		{"/system/bin/dumpsys", "isub"},
 	}
 	if !reflect.DeepEqual(executor.calls, wantCalls) {
@@ -726,13 +727,7 @@ func TestContentProviderMapsOnePlusSIMIDToSlotWithoutSlotIndexColumn(t *testing.
 
 func TestContentProviderEnrichesVendorSubscriptionWithDumpsysSlot(t *testing.T) {
 	executor := &fakeCommandExecutor{responses: [][]byte{
-		[]byte("Row: 0 _id=6\n"),
-		[]byte("No result found.\n"),
-		[]byte("Row: 0 sim_id=6\n"),
-		[]byte("No result found.\n"),
-		[]byte("Row: 0 _id=6\n"),
-		[]byte("Row: 0 number=+8618555000006\n"),
-		[]byte("Row: 0 carrier_name=fixture carrier\n"),
+		[]byte("Row: 0 _id=6, sim_id=-1, number=+8618555000006, carrier_name=fixture carrier\n"),
 		[]byte("Active subscription info list:\n{id=6 simSlotIndex=1 carrierName=fixture number=[****]}\n"),
 	}}
 	runner := contentProviderRunner{
@@ -750,6 +745,35 @@ func TestContentProviderEnrichesVendorSubscriptionWithDumpsysSlot(t *testing.T) 
 		profiles[0].SubscriptionID == nil || *profiles[0].SubscriptionID != 6 ||
 		profiles[0].PhoneNumber != "+8618555000006" {
 		t.Fatalf("profiles=%+v", profiles)
+	}
+}
+
+func TestSIMProfilesFastUsesSinglePortableProjection(t *testing.T) {
+	executor := &fakeCommandExecutor{responses: [][]byte{
+		[]byte("Row: 0 _id=5, sim_id=1, number=+8618056769249, carrier_name=中国电信\n" +
+			"Row: 1 _id=6, sim_id=-1, number=NULL, carrier_name=中国移动\n"),
+	}}
+	runner := contentProviderRunner{
+		executor: executor, binary: "/system/bin/content", userID: 0,
+	}
+	profiles, err := runner.listSIMProfilesFast(context.Background())
+	if err != nil || len(profiles) != 2 {
+		t.Fatalf("profiles=%v err=%v", profiles, err)
+	}
+	if len(executor.calls) != 1 {
+		t.Fatalf("expected 1 content process, got %d", len(executor.calls))
+	}
+	joined := strings.Join(executor.calls[0], " ")
+	if !strings.Contains(joined, "_id,sim_id,number,carrier_name") ||
+		strings.Contains(joined, "slot_index") || strings.Contains(joined, "subscription_id") {
+		t.Fatalf("projection not portable: %s", joined)
+	}
+	if profiles[0].SlotIndex == nil || *profiles[0].SlotIndex != 1 ||
+		profiles[0].PhoneNumber != "+8618056769249" {
+		t.Fatalf("SIM 1 mismatch: %+v", profiles[0])
+	}
+	if profiles[1].PhoneNumber != "" {
+		t.Fatalf("literal NULL must not become phone number: %+v", profiles[1])
 	}
 }
 

@@ -905,6 +905,10 @@ while [ ! -e "$DISABLED_MARKER" ]; do
             ;;
     esac
     if [ "$command_poll_due" = 1 ]; then
+        # Keep CPU awake briefly while running remote command and voice sync polls.
+        if [ -w /sys/power/wake_lock ]; then
+            printf 'sms-relay-work:25000' > /sys/power/wake_lock 2>/dev/null || true
+        fi
         SMS_RELAY_WAKE_HELPER="$MODDIR/system/bin/sms-relay-wake" "$RUNTIME" commands --config "$CONFIG_PATH" >/dev/null 2>&1 || true
         "$RUNTIME" voice-sync --config "$CONFIG_PATH" --state-dir "$STATE_DIR/run" >/dev/null 2>&1 || true
         case "$command_now" in
@@ -931,6 +935,9 @@ while [ ! -e "$DISABLED_MARKER" ]; do
         continue
     fi
 
+    if [ -w /sys/power/wake_lock ]; then
+        printf 'sms-relay-work:25000' > /sys/power/wake_lock 2>/dev/null || true
+    fi
     reader_failed=0
 	run_reader || reader_failed=1
 	if [ "$reader_failed" = "0" ]; then

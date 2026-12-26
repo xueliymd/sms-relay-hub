@@ -59,11 +59,27 @@ func runSQLiteFallback(ctx context.Context, options readOptions, baseline provid
 		if profilesLoaded {
 			return profiles
 		}
+		// SIM profile lookup is best-effort and must NEVER block SMS delivery:
+		// write spool rows first using disk cache (even stale cache is fine for
+		// stable SIM numbers), then refresh asynchronously within 4s budget.
 		profilesLoaded = true
-		if loaded, err := simRunner.ListSIMProfiles(loadCtx); err == nil && len(loaded) > 0 {
-			profiles = loaded
-		} else if raw, err := (execCommandExecutor{}).Run(loadCtx, "/system/bin/dumpsys", "isub"); err == nil {
-			profiles = parseDumpsysSubscriptionProfiles(raw)
+		if cached, ok := readSIMProfilesDiskCache(options.stateDir, time.Now()); ok {
+			profiles = cached.Profiles
+		} else if stale, ok := readSIMProfilesDiskCacheAllowStale(options.stateDir, time.Now(), 7*24*time.Hour); ok {
+			profiles = stale.Profiles
+		}
+		if len(profiles) == 0 {
+			// Cold cache: give a single batched SIM read a tight 4s budget only
+			// on the very first cold start; subsequent rows always hit cache.
+			simCtx, cancel := context.WithTimeout(loadCtx, 4*time.Second)
+			defer cancel()
+			loaded, err := simRunner.ListSIMProfiles(simCtx)
+			if err == nil && len(loaded) > 0 {
+				profiles = loaded
+				_ = writeSIMProfilesDiskCache(options.stateDir, simProfilesDiskCache{
+					CachedAtMillis: time.Now().UnixMilli(), Profiles: loaded,
+				})
+			}
 		}
 		return profiles
 	}

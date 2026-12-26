@@ -125,11 +125,13 @@ func (runner contentProviderRunner) readContentField(ctx context.Context, uri st
 }
 
 func (runner contentProviderRunner) ListSIMProfiles(ctx context.Context) ([]simProfile, error) {
-	profiles, providerErr := runner.listSIMProfilesFromProvider(ctx)
+	profiles, providerErr := runner.listSIMProfilesFast(ctx)
 	if runner.dumpsysBinary == "" {
 		return profiles, providerErr
 	}
-	raw, err := runner.executor.Run(ctx, runner.dumpsysBinary, "isub")
+	dumpsysCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	raw, err := runner.executor.Run(dumpsysCtx, runner.dumpsysBinary, "isub")
 	if err != nil {
 		if len(profiles) > 0 {
 			return profiles, nil

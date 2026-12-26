@@ -84,6 +84,10 @@ func (reader *providerReader) loadSIMProfilesCached(ctx context.Context) ([]simP
 }
 
 func readSIMProfilesDiskCache(dir string, now time.Time) (simProfilesDiskCache, bool) {
+	return readSIMProfilesDiskCacheAllowStale(dir, now, 0)
+}
+
+func readSIMProfilesDiskCacheAllowStale(dir string, now time.Time, maxAge time.Duration) (simProfilesDiskCache, bool) {
 	path := filepath.Join(dir, simProfilesCacheFileName)
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > simProfilesCacheMaxBytes {
@@ -106,7 +110,11 @@ func readSIMProfilesDiskCache(dir string, now time.Time) (simProfilesDiskCache, 
 		return simProfilesDiskCache{}, false
 	}
 	ageMillis := now.UnixMilli() - cache.CachedAtMillis
-	if ageMillis < 0 || ageMillis >= simProfilesCacheTTL.Milliseconds() {
+	limit := simProfilesCacheTTL
+	if maxAge > limit {
+		limit = maxAge
+	}
+	if ageMillis < 0 || ageMillis >= limit.Milliseconds() {
 		return simProfilesDiskCache{}, false
 	}
 	return cache, true
