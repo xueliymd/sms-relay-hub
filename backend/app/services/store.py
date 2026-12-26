@@ -2262,6 +2262,33 @@ class RelayStore:
                     self._audit(session, "message.deleted", message_id)
                 return len(existing_ids)
 
+    def delete_device_messages(self, device_id: UUID | str, source: str | None = None) -> int:
+        """Delete all platform-side message records (and their OTP pool rows) for a device.
+
+        Only affects server-stored SMS records; never touches the phone's local SMS inbox.
+        """
+        did = str(device_id)
+        clean_source = source.strip() if source and source.strip() else None
+        with self.lock:
+            with self.session_factory.begin() as session:
+                condition = MessageModel.device_id == did
+                if clean_source is not None:
+                    condition = and_(condition, MessageModel.source == clean_source)
+                ids = list(
+                    session.scalars(select(MessageModel.id).where(condition)).all()
+                )
+                if not ids:
+                    return 0
+                session.execute(delete(OtpModel).where(OtpModel.message_id.in_(ids)))
+                session.execute(delete(MessageModel).where(MessageModel.id.in_(ids)))
+                self._audit(
+                    session,
+                    "message.device_deleted",
+                    did,
+                    {"device_id": did, "deleted": len(ids), "source": clean_source},
+                )
+                return len(ids)
+
     def claim(
         self,
         *,

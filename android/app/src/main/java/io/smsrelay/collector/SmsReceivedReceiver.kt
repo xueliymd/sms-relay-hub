@@ -32,6 +32,11 @@ class SmsReceivedReceiver : BroadcastReceiver() {
         captureExecutor.execute {
             var handedOffToRunner = false
             try {
+                if (SmsIntakeMode.isNotificationMode(appContext)) {
+                    // Mutually exclusive Mode 3: notification listener is the sole upload path.
+                    SmsRelayStatusStore(appContext).record("免短信权限模式：短信已由通知直收通道处理")
+                    return@execute
+                }
                 val config = SmsRelayRuntime.config(appContext)
                 if (config == null) {
                     SmsRelayStatusStore(appContext).record("失败：尚未配置设备")
@@ -44,14 +49,38 @@ class SmsReceivedReceiver : BroadcastReceiver() {
                 // Start TCP/TLS handshake immediately, in parallel with SIM lookup and local DB encryption.
                 RelayHttp.warmUpAsync(config.baseUrl)
 
+                // If the OEM broadcast omitted slot/sub_id extras, give the system SMS provider a brief
+                // moment to finish writing the row and read only the matching row's sub_id (never read=0,
+                // never latest-1, so back-to-back SMS keep their own SIM and none is dropped).
+                var effectiveSlotHint = subscriptionHints.slotIndex
+                var effectiveSubIdHint = subscriptionHints.subscriptionId
+                if (effectiveSlotHint == null && effectiveSubIdHint == null) {
+                    try {
+                        Thread.sleep(INBOX_ENRICH_DELAY_MS)
+                        val enriched = SmsInboxSubscriptionLookup.enrich(
+                            appContext,
+                            body,
+                            broadcastReceivedAtMillis,
+                            effectiveSubIdHint,
+                            effectiveSlotHint,
+                        )
+                        effectiveSlotHint = enriched.slotIndex
+                        effectiveSubIdHint = enriched.subscriptionId
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    } catch (_: Exception) {
+                        // Enrichment is strictly best-effort; broadcast still goes out on time.
+                    }
+                }
+
                 // SIM metadata is enrichment only. A vendor/telephony provider can temporarily reject
                 // or omit SubscriptionInfo while the SMS itself is already available.
                 var subscriptionMetadataFailed = false
                 val subscriptionSnapshot = try {
                     SmsRelayRuntime.captureSubscription(
                         context = appContext,
-                        slotIndexHint = subscriptionHints.slotIndex,
-                        subscriptionIdHint = subscriptionHints.subscriptionId,
+                        slotIndexHint = effectiveSlotHint,
+                        subscriptionIdHint = effectiveSubIdHint,
                     )
                 } catch (_: Exception) {
                     subscriptionMetadataFailed = true
@@ -62,7 +91,7 @@ class SmsReceivedReceiver : BroadcastReceiver() {
                     body = body,
                     messageDateMillis = messageDate,
                     receivedAtMillis = broadcastReceivedAtMillis,
-                    simSlot = subscriptionHints.slotIndex,
+                    simSlot = effectiveSlotHint,
                     subscriptionSnapshot = subscriptionSnapshot,
                     collectorInstanceId = CollectorIdentityStore(appContext).getOrCreate(),
                     collectorVersion = BuildConfig.VERSION_NAME,
@@ -147,6 +176,7 @@ class SmsReceivedReceiver : BroadcastReceiver() {
 
     private companion object {
         const val CAPTURE_FAILURE_STATUS = "SMS capture failed"
+        const val INBOX_ENRICH_DELAY_MS = 600L
         val captureExecutor = Executors.newFixedThreadPool(4) { task ->
             Thread(task, "sms-relay-capture").apply { isDaemon = true }
         }

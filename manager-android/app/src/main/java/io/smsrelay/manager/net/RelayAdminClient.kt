@@ -225,6 +225,37 @@ class RelayAdminClient(
     fun deleteMessage(token: String, messageId: String) =
         executeNoContent(adminWriteRequest("/api/v1/admin/messages/$messageId", token, "DELETE", null))
 
+    /**
+     * 清除中转平台服务器上某台设备的全部云端短信记录（含未在当前界面加载出的历史旧短信），
+     * 不会删除手机本地短信，也不会删除远程指令记录。
+     *
+     * 优先调用后端 DELETE /admin/devices/{id}/messages；
+     * 若服务器尚未升级（HTTP 404/405 路由不存在），自动降级用现有分页查询 + 批量删除接口清空，
+     * 因此管理端单独升级也能正常清理。
+     */
+    fun deleteDeviceMessages(token: String, deviceId: String): Int {
+        val url = baseUrl.http("/api/v1/admin/devices/$deviceId/messages")
+        val request = Request.Builder().url(url).header(ADMIN_HEADER, token).delete().build()
+        try {
+            return executeObject(request).optInt("deleted", 0)
+        } catch (error: AdminClientException.HttpFailure) {
+            if (error.statusCode != 404 && error.statusCode != 405) throw error
+        }
+        // Fallback for servers running < 1.2.13 without the scoped DELETE endpoint.
+        var totalDeleted = 0
+        var pages = 0
+        while (pages < 200) {
+            pages++
+            val batch = messages(token, deviceId = deviceId, simSlot = null, cursor = null, limit = 500, offset = 0)
+            if (batch.isEmpty()) break
+            val ids = batch.map { it.id }
+            val deleted = ids.chunked(500).sumOf { chunk -> bulkDeleteMessages(token, chunk) }
+            totalDeleted += deleted
+            if (deleted == 0 || batch.size < 500) break
+        }
+        return totalDeleted
+    }
+
     /** 批量删除消息，返回实际删除条数。 */
     fun bulkDeleteMessages(token: String, messageIds: List<String>): Int {
         require(messageIds.isNotEmpty() && messageIds.size <= 500) { "批量删除需要 1~500 条消息" }

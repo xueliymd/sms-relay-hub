@@ -40,6 +40,7 @@ class MessageScreen(
     onDelete: (AdminMessage) -> Unit,
     onBulkDelete: () -> Unit,
     onRetention: () -> Unit,
+    private val onClearDeviceSms: (AdminMessage) -> Unit = {},
     private val onSearch: (String) -> Unit = {},
 ) {
     private val deviceLabels = mutableListOf("全部设备")
@@ -265,7 +266,15 @@ class MessageScreen(
             countText,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginStart = context.dp(2)
-                bottomMargin = context.dp(6)
+                bottomMargin = context.dp(2)
+            },
+        )
+        root.addView(
+            TextView(context).apply {
+                text = "提示：长按任意短信卡片可复制、删除本条或清除该设备在平台上的全部记录（不删手机本地）"
+                textSize = 11.5f
+                setTextColor(uiColor(UiColors.TEXT_MUTED))
+                setPadding(context.dp(2), 0, context.dp(2), context.dp(4))
             },
         )
         root.addView(
@@ -461,6 +470,10 @@ class MessageScreen(
                 orientation = LinearLayout.VERTICAL
                 setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
                 background = roundedBg(context, UiColors.SURFACE, UiColors.BORDER, 16)
+                setOnLongClickListener {
+                    showMessageActionMenu(message, deviceName)
+                    true
+                }
             }
 
             val header = LinearLayout(context).apply {
@@ -581,6 +594,26 @@ class MessageScreen(
                 setPadding(0, 0, 0, context.dp(10))
                 addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             }
+        }
+
+        /** 参考双卡助手「云端信息」长按菜单：复制短信 / 删除本条 / 清除该设备云端全部记录。 */
+        private fun showMessageActionMenu(message: AdminMessage, deviceName: String) {
+            val unread = message.readAt == null
+            val otp = message.otpCode?.takeIf { it.isNotBlank() }
+            val items = buildList {
+                add("复制短信正文" to { message.body?.takeIf { b -> b.isNotBlank() }?.let(onCopy) })
+                if (otp != null) add("复制验证码 $otp" to { onCopy(otp) })
+                add(if (unread) "标为已读" to { onToggleRead(message) } else "标为未读" to { onToggleRead(message) })
+                add("删除本条云端记录（不删手机）" to { onDelete(message) })
+                add("清除「$deviceName」全部平台记录" to { onClearDeviceSms(message) })
+            }
+            android.app.AlertDialog.Builder(context)
+                .setTitle("${message.sender} · $deviceName")
+                .setItems(items.map { it.first }.toTypedArray()) { _, which ->
+                    items[which].second.invoke()
+                }
+                .setNegativeButton("取消", null)
+                .show()
         }
     }
 }

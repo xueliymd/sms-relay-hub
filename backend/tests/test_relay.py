@@ -2507,6 +2507,37 @@ def test_admin_can_bulk_delete_messages_and_ignore_unknown_ids(client: TestClien
     assert invalid.status_code == 422
 
 
+def test_admin_can_delete_device_messages_without_touching_other_devices(client: TestClient) -> None:
+    sc_a = create_device(client, client_type="ios_shortcut", auth_kind="bearer")
+    sc_b = create_device(client, client_type="ios_shortcut", auth_kind="bearer")
+    did_a = sc_a["device"]["id"]
+    did_b = sc_b["device"]["id"]
+    for content, tok in [("code 111111", sc_a["credential"]["secret"]), ("code 222222", sc_a["credential"]["secret"]), ("code 333333", sc_b["credential"]["secret"])]:
+        resp = client.post(
+            "/api/v1/ingest/shortcut",
+            json={"message": content},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert resp.status_code in (200, 201), resp.text
+
+    all_before = client.get("/api/v1/admin/messages", headers=ADMIN_HEADERS).json()
+    assert len(all_before) == 3
+
+    resp = client.delete(f"/api/v1/admin/devices/{did_a}/messages", headers=ADMIN_HEADERS)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"deleted": 2}
+
+    remaining = client.get("/api/v1/admin/messages", headers=ADMIN_HEADERS).json()
+    assert len(remaining) == 1
+    assert remaining[0]["device_id"] == did_b
+    # OTP claim pool entries belonging to deleted messages must also be gone.
+    otps = client.get("/api/v1/admin/otps", headers=ADMIN_HEADERS).json()
+    assert all(item["device_id"] == did_b for item in otps)
+    # Second call is idempotent (0 deleted).
+    again = client.delete(f"/api/v1/admin/devices/{did_a}/messages", headers=ADMIN_HEADERS)
+    assert again.status_code == 200 and again.json() == {"deleted": 0}
+
+
 def test_otp_claim_filters_by_receiving_phone_and_text_endpoint_returns_code(
     client: TestClient,
 ) -> None:

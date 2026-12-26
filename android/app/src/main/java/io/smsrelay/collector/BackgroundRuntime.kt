@@ -130,6 +130,24 @@ object BackgroundRuntime {
     }
 
     /**
+     * 直接弹系统「要允许应用一直在后台运行吗？」确认框（与双卡助手一致），
+     * 个别 ROM 解析异常或拒绝启动时回退到电池优化列表页。
+     */
+    fun requestIgnoreBatteryOptimizationsDialog(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && isIgnoringBatteryOptimizations(context)) {
+            openBatteryOptimizationSettings(context)
+            return
+        }
+        val direct = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${context.packageName}"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(direct) }.isFailure) {
+            openBatteryOptimizationSettings(context)
+        }
+    }
+
+    /**
      * 打开"省电 / 自启动"相关设置页，由用户自行把本应用设为"不受限制"。
      *
      * 原先是两个按钮（"后台运行不受限制" 与 "打开应用详情（自启动/省电）"），

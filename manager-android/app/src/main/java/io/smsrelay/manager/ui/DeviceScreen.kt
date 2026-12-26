@@ -34,6 +34,8 @@ class DeviceScreen(
     private val onRefreshCommands: (AdminDevice) -> Unit = {},
     private val onDeleteCommand: (AdminDevice, DeviceCommand) -> Unit = { _, _ -> },
     private val onClearCommands: (AdminDevice) -> Unit = {},
+    private val onClearPlatformSms: (AdminDevice) -> Unit = {},
+    private val onOpenDevicePlatformSms: (AdminDevice) -> Unit = {},
 ) {
     fun render(devices: List<AdminDevice>, profiles: Map<String, List<SimProfile>>): View {
         val root = pageContent(context)
@@ -253,8 +255,9 @@ class DeviceScreen(
         card.addMatch(
             noticeBox(
                 context,
-                "需在采集端单独授权；未领取默认 10 分钟过期，已领取默认 30 分钟回传窗口。\n" +
-                    "查最近短信：发件人默认脱敏保护隐私，正文与时间在下方展开；删除仅删除平台指令记录，不删手机本地短信。",
+                "指令回传只保存在指令记录里，不会写入平台「短信记录」。\n" +
+                    "• 清空记录：只删指令回传明细；\n" +
+                    "• 清除平台短信：删中转平台服务器上这台设备的短信记录（含历史旧记录），不删手机本地短信。",
                 BadgeTone.GRAY,
             ),
             topMarginDp = 4,
@@ -301,12 +304,21 @@ class DeviceScreen(
                 buttonRow(
                     context,
                     refreshButton,
-                    dangerButton(context, "清空记录") { onClearCommands(device) },
+                    compactDangerButton(context, "清空记录") { onClearCommands(device) },
                 ),
                 topMarginDp = 8,
             )
         }
+        card.addMatch(
+            buttonRow(
+                context,
+                secondaryButton(context, "查看平台短信") { onOpenDevicePlatformSms(device) },
+                dangerButton(context, "清除平台短信") { onClearPlatformSms(device) },
+            ),
+            topMarginDp = 8,
+        )
     }
+
 
     private fun commandRow(device: AdminDevice, command: DeviceCommand): LinearLayout {
         val (statusTone, statusText) = when (command.status) {

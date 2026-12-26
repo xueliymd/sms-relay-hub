@@ -206,4 +206,41 @@ class RelayAdminClientTest {
         assertEquals(300, qr.ttlSeconds)
         assertTrue(qr.qrText.contains("sms-relay-enroll"))
     }
+
+    @Test
+    fun deleteDeviceMessagesCallsScopedDeleteEndpoint() {
+        server.enqueue(json("""{"deleted":7}"""))
+        val deleted = client.deleteDeviceMessages("session-token", "dev-1")
+        assertEquals(7, deleted)
+        val req = server.takeRequest()
+        assertEquals("DELETE", req.method)
+        assertEquals("/api/v1/admin/devices/dev-1/messages", req.path)
+        assertEquals("session-token", req.getHeader("X-Admin-Token"))
+    }
+
+    @Test
+    fun deleteDeviceMessagesFallsBackToBulkDeleteWhenServerNotUpgraded() {
+        // Old server returns 404 for the new route; client falls back to list + bulk-delete.
+        server.enqueue(MockResponse().setResponseCode(404).setBody("{}"))
+        server.enqueue(
+            json(
+                """[{"id":"m1","device_id":"dev-1","received_at":"2026-09-01T08:00:00Z","created_at":"2026-09-01T08:00:01Z","message_date":"2026-09-01T07:59:58Z","sender":"106","body":"hi","source":"android_app","sim_slot":0,"subscription_id":1,"receiving_phone_masked":null,"receiving_identity_status":"resolved","otp_code":null}]""",
+            ),
+        )
+        server.enqueue(json("""{"deleted":1}"""))
+
+        val deleted = client.deleteDeviceMessages("session-token", "dev-1")
+        assertEquals(1, deleted)
+
+        val first = server.takeRequest()
+        assertEquals("DELETE", first.method)
+        assertEquals("/api/v1/admin/devices/dev-1/messages", first.path)
+        val second = server.takeRequest()
+        assertEquals("GET", second.method)
+        assertEquals("/api/v1/admin/messages", second.requestUrl?.encodedPath)
+        assertEquals("dev-1", second.requestUrl?.queryParameter("device_id"))
+        val third = server.takeRequest()
+        assertEquals("POST", third.method)
+        assertEquals("/api/v1/admin/messages/bulk-delete", third.path)
+    }
 }

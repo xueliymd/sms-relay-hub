@@ -41,6 +41,14 @@ class MessageTimeline(private val capacity: Int = 500) {
         ids.forEach(messages::remove)
     }
 
+    @Synchronized
+    fun removeForDevice(deviceId: String) {
+        val iterator = messages.entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next().value.deviceId == deviceId) iterator.remove()
+        }
+    }
+
     private fun ordered(): List<AdminMessage> = messages.values.sortedWith(
         compareByDescending<AdminMessage> { MessageTime.parse(it.createdAt) ?: Instant.MIN }
             .thenByDescending { it.createdAt }

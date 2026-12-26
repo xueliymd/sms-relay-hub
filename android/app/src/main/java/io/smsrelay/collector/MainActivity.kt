@@ -68,6 +68,10 @@ class MainActivity : Activity() {
     private var accessibilityStatus: TextView? = null
     private var batteryStatus: TextView? = null
     private var notificationStatus: TextView? = null
+    private var intakeModeStatus: TextView? = null
+    private var overlayStatus: TextView? = null
+    private var notifListenerRowStatus: TextView? = null
+    private var oneTapGuideStatus: TextView? = null
     private val rcsDynamicViews = mutableListOf<Pair<TextView, () -> String>>()
     private var onSecondaryPage = false
     private val configStore by lazy { SmsRelayConfigStore(this) }
@@ -450,6 +454,10 @@ class MainActivity : Activity() {
         accessibilityStatus = null
         batteryStatus = null
         notificationStatus = null
+        intakeModeStatus = null
+        overlayStatus = null
+        notifListenerRowStatus = null
+        oneTapGuideStatus = null
         rcsDynamicViews.clear()
 
         val root = LinearLayout(this).apply {
@@ -474,33 +482,80 @@ class MainActivity : Activity() {
         }
 
         container.addView(sectionHeader("权限与后台保活"))
+        val (guideRow, guideSub) = settingRow(
+            "一键权限引导",
+            oneTapGuideSummary(),
+            chevronView(),
+        ) {
+            showOneTapPermissionGuideDialog()
+        }
+        oneTapGuideStatus = guideSub
+        container.addView(guideRow)
+        container.addView(cardDivider())
+
         val (smsRow, smsSub) = settingRow("短信权限", smsPermissionSummary(), chevronView()) {
-            requestMissingPermissions(smsPermissions(), RECEIVE_SMS_REQUEST)
+            showSmsPermissionGuideDialog()
         }
         permissionStatus = smsSub
         container.addView(smsRow)
 
+        val (modeRow, modeSub) = settingRow("短信接收模式", smsIntakeModeSummary(), chevronView()) {
+            showSmsIntakeModeDialog()
+        }
+        intakeModeStatus = modeSub
+        container.addView(modeRow)
+
         val (simRow, simSub) = settingRow("SIM 号码权限", simMetadataPermissionSummary(), chevronView()) {
-            requestMissingPermissions(optionalPhoneMetadataPermissions(), OPTIONAL_PHONE_METADATA_REQUEST)
+            showPermissionExplainDialog(
+                title = "SIM 号码权限",
+                message = "应用场景：双卡识别与自动读取本机号码。\n\n" +
+                    "开启 READ_PHONE_STATE / READ_PHONE_NUMBERS 后可自动获取 SIM 卡槽与手机号信息。\n" +
+                    "未授予时不影响短信广播接收本身，卡槽仍会尽力从广播参数和短信库补齐；也可以稍后在平台管理端手动绑定手机号。",
+                confirmLabel = "去开启",
+            ) {
+                requestMissingPermissions(optionalPhoneMetadataPermissions(), OPTIONAL_PHONE_METADATA_REQUEST)
+            }
         }
         optionalPermissionStatus = simSub
         container.addView(simRow)
 
         val (a11yRow, a11ySub) = settingRow("无障碍保活", accessibilityStatusSummary(), chevronView()) {
-            toggleAccessibilityKeepAlive()
+            showPermissionExplainDialog(
+                title = "无障碍保活（辅助功能）",
+                message = "应用场景：防止后台进程被系统清理后无法自动恢复转发。\n\n" +
+                    "本应用的无障碍服务不读取屏幕文字、不模拟点击，仅用于提升进程存活与自动重启能力。\n\n" +
+                    "如果系统提示「受限制的设置」导致开关变灰：请点「去开启」后选择「打开应用信息」，点右上角 ⋮ 开启「允许受限制的设置」；小米澎湃机型也可用一键引导里的 ADB 命令解除。",
+                confirmLabel = "去开启",
+            ) {
+                toggleAccessibilityKeepAlive()
+            }
         }
         accessibilityStatus = a11ySub
         container.addView(a11yRow)
 
         val (batRow, batSub) = settingRow("电池优化", batterySummaryText(), chevronView()) {
-            BackgroundRuntime.openBatteryOptimizationSettings(this@MainActivity)
+            showPermissionExplainDialog(
+                title = "后台运行（电池优化白名单）",
+                message = "应用场景：息屏、锁屏或长时间后台驻留时仍能实时接收并转发短信。\n\n" +
+                    "点击「去开启」后，系统会弹出「要允许应用一直在后台运行吗？」确认框，请选择「允许」；若系统未弹出该框，会自动进入电池优化列表，请手动将本应用设为「不优化 / 不受限制」。",
+                confirmLabel = "去开启",
+            ) {
+                BackgroundRuntime.requestIgnoreBatteryOptimizationsDialog(this@MainActivity)
+            }
         }
         batteryStatus = batSub
         container.addView(batRow)
 
         container.addView(
-            settingRow("省电/自启动设置", "厂商耗电管理与自启动白名单", chevronView()) {
-                BackgroundRuntime.openBackgroundRestrictionSettings(this@MainActivity)
+            settingRow("省电/自启动设置", "厂商耗电管理与自启动白名单（跳系统设置手动开启）", chevronView()) {
+                showPermissionExplainDialog(
+                    title = "省电与自启动设置",
+                    message = "应用场景：部分国产 ROM（小米、华为、OPPO、vivo 等）除了电池优化外，还有单独的「自启动管理」和「省电策略」开关。\n\n" +
+                        "请在打开的页面中开启「自启动」，并将省电策略设为「无限制 / 不限制后台运行」。",
+                    confirmLabel = "去开启",
+                ) {
+                    BackgroundRuntime.openBackgroundRestrictionSettings(this@MainActivity)
+                }
             }.first,
         )
         container.addView(
@@ -514,11 +569,41 @@ class MainActivity : Activity() {
         )
 
         val (notifRow, notifSub) = settingRow("后台通知权限", notificationSummaryText(), chevronView()) {
-            requestOrOpenNotificationSettings()
+            showPermissionExplainDialog(
+                title = "后台通知权限",
+                message = "应用场景：前台服务常驻状态栏，防止系统因应用无通知而限制后台运行，同时方便你随时查看转发服务是否在线。",
+                confirmLabel = "去开启",
+            ) {
+                requestOrOpenNotificationSettings()
+            }
         }
         notificationStatus = notifSub
         container.addView(notifRow)
-        container.addView(sectionHint("点按条目即可授权或跳转对应系统设置，返回后状态自动刷新。"))
+        val (nlRow, nlSub) = settingRow("通知使用权（免短信权限）", notifAccessSummary(), chevronView()) {
+            showPermissionExplainDialog(
+                title = "通知使用权",
+                message = "应用场景：1. 免短信权限模式（模式三）的唯一收信通道，无需授予短信权限即可接收系统信息 App 推送的通知短信；\n2. 纯 5G 消息 / RCS 不走短信广播时的补漏通道。\n\n开启后在列表中找到「Relay短信转发」并打开开关即可。",
+                confirmLabel = "去开启",
+            ) {
+                RcsEnvironmentProbe.openNotificationAccessSettings(this)
+            }
+        }
+        notifListenerRowStatus = nlSub
+        container.addView(nlRow)
+        val overlaySummary = overlayPermissionSummary()
+        val (overlayRow, overlaySub) = settingRow("悬浮窗权限（辅助保活）", overlaySummary, chevronView()) {
+            showPermissionExplainDialog(
+                title = "悬浮窗权限",
+                message = "应用场景：辅助保活双保险之一，应用被系统回收或界面重载时帮助维持后台活跃。不弹出任何可见悬浮窗。\n\n" +
+                    "不授予该权限不影响短信接收和转发主流程。",
+                confirmLabel = "去开启",
+            ) {
+                openOverlaySettings()
+            }
+        }
+        overlayStatus = overlaySub
+        container.addView(overlayRow)
+        container.addView(sectionHint("点按条目先查看权限用途说明，再点「去开启」授权或跳转系统设置；从设置页返回后状态自动刷新。"))
 
         buildRcsSettingsSection(container)
 
@@ -682,10 +767,17 @@ class MainActivity : Activity() {
             READ_SMS_REQUEST,
             VOICE_CALL_REQUEST,
             IMAGE_PICK_REQUEST,
+            ALL_PERMISSIONS_REQUEST,
         )
         if (handled) {
             notifyPermissionResult(requestCode, permissions, grantResults)
             runCatching { SmsInboxObserverController.refresh(this) }
+            if (requestCode == ALL_PERMISSIONS_REQUEST) {
+                refreshStatus()
+                if (!BackgroundRuntime.isIgnoringBatteryOptimizations(this)) {
+                    BackgroundRuntime.requestIgnoreBatteryOptimizationsDialog(this)
+                }
+            }
         }
         if (requestCode == CAMERA_REQUEST && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             startQrEnrollment()
@@ -702,6 +794,10 @@ class MainActivity : Activity() {
         accessibilityStatus = null
         batteryStatus = null
         notificationStatus = null
+        intakeModeStatus = null
+        overlayStatus = null
+        notifListenerRowStatus = null
+        oneTapGuideStatus = null
         rcsDynamicViews.clear()
 
         val root = LinearLayout(this).apply {
@@ -1115,6 +1211,10 @@ class MainActivity : Activity() {
         accessibilityStatus?.text = accessibilityStatusSummary()
         batteryStatus?.text = batterySummaryText()
         notificationStatus?.text = notificationSummaryText()
+        intakeModeStatus?.text = smsIntakeModeSummary()
+        overlayStatus?.text = overlayPermissionSummary()
+        notifListenerRowStatus?.text = notifAccessSummary()
+        oneTapGuideStatus?.text = oneTapGuideSummary()
         for ((view, provider) in rcsDynamicViews.toList()) {
             runCatching { view.text = provider() }
         }
@@ -1126,6 +1226,7 @@ class MainActivity : Activity() {
         serviceSubtitleView?.text = when {
             !configured -> "尚未配置平台连接信息，请在下方保存"
             !relayEnabled -> "转发已暂停（点右侧开关恢复）"
+            SmsIntakeMode.isNotificationMode(this) -> "后台服务运行中 · 免短信权限模式（通知直收）"
             else -> "后台服务运行中 · 短信实时转发"
         }
         val answerGranted = isGranted(Manifest.permission.ANSWER_PHONE_CALLS)
@@ -1192,7 +1293,13 @@ class MainActivity : Activity() {
     private fun buildRcsSettingsSection(container: LinearLayout) {
         container.addView(sectionHeader("5G 消息 / RCS 与验证码保护"))
         container.addView(
-        sectionHint("推荐协同：短信广播极速主通道 + 短信库新增监听补漏（卡槽与绑定手机号准确）。通知兜底默认关闭，仅纯 RCS 不走广播也不进短信库时按需开启。"),
+        sectionHint(
+            if (SmsIntakeMode.isNotificationMode(this)) {
+                "当前处于「免短信权限模式」：仅由下方通知使用权监听系统短信 App 直收，短信广播与短信库监听已自动停用，绝不双发。"
+            } else {
+                "推荐极速模式：短信广播毫秒直发 + 缺卡槽自动读库补齐（卡槽与绑定手机号准确）。通知兜底默认关闭，避免双发与延迟；短信权限被锁死时可切换到「免短信权限模式」。"
+            },
+        ),
         )
         switchSettingWithSubtitle(
             container,
@@ -1271,6 +1378,15 @@ class MainActivity : Activity() {
     }
 
     private fun notifFallbackSummary(): String {
+        if (SmsIntakeMode.isNotificationMode(this)) {
+            return when {
+                !RcsEnvironmentProbe.isNotificationAccessGranted(this) ->
+                    "免短信权限模式运行中：待授予「通知使用权」后即可收信"
+                RcsNotificationListenerService.listenerConnected ->
+                    "免短信权限模式运行中：通知直收已连接（0 延迟立即上报，广播已停用）"
+                else -> "免短信权限模式已授权：等待系统绑定监听服务（稍后自动连接）"
+            }
+        }
         if (!RcsFallbackSettings.isNotifEnabled(this)) {
             return "已关闭（推荐）：普通短信走极速广播 + 短信库补漏，卡槽与绑定手机号准确"
         }
@@ -1460,6 +1576,264 @@ class MainActivity : Activity() {
         }
     }.toTypedArray()
 
+    /** Unified rationale dialog (same UX as SMSHelper): explain use case first, then go. */
+    private fun showPermissionExplainDialog(
+        title: String,
+        message: String,
+        confirmLabel: String = "去开启",
+        negativeLabel: String = "取消",
+        extraActionLabel: String? = null,
+        onExtraAction: (() -> Unit)? = null,
+        onConfirm: () -> Unit,
+    ) {
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setNegativeButton(negativeLabel, null)
+            .setPositiveButton(confirmLabel) { _, _ -> onConfirm() }
+        if (extraActionLabel != null && onExtraAction != null) {
+            builder.setNeutralButton(extraActionLabel) { _, _ -> onExtraAction() }
+        }
+        builder.show()
+    }
+
+    /** Missing runtime permissions filtered to those declared & applicable on this OS version. */
+    private fun missingAllRuntimePermissions(): Array<String> {
+        val declared = runCatching {
+            val info = packageManager.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS)
+            info.requestedPermissions?.toSet().orEmpty()
+        }.getOrDefault(emptySet())
+        return buildList {
+            addAll(smsPermissions())
+            addAll(optionalPhoneMetadataPermissions())
+            add(Manifest.permission.READ_CALL_LOG)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                add(Manifest.permission.ANSWER_PHONE_CALLS)
+            }
+            add(Manifest.permission.RECORD_AUDIO)
+            add(audioReadPermission())
+            if (BackgroundRuntime.needsNotificationPermission(Build.VERSION.SDK_INT)) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }.distinct().filter { it in declared && !isGranted(it) }.toTypedArray()
+    }
+
+    private fun missingCoreRuntimePermissions(): List<String> = listOfNotNull(
+        Manifest.permission.RECEIVE_SMS.takeIf { !isGranted(it) }?.let { "短信权限" },
+        Manifest.permission.READ_PHONE_STATE.takeIf { !isGranted(it) }?.let { "SIM 号码权限" },
+        Manifest.permission.POST_NOTIFICATIONS.takeIf {
+            BackgroundRuntime.needsNotificationPermission(Build.VERSION.SDK_INT) && !isGranted(it)
+        }?.let { "后台通知" },
+        Manifest.permission.ANSWER_PHONE_CALLS.takeIf {
+            voiceStore.isLocalEnabled() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isGranted(it)
+        }?.let { "语音接听权限" },
+    )
+
+    private fun oneTapGuideSummary(): String {
+        val missing = missingCoreRuntimePermissions()
+        val extras = buildList {
+            if (!AccessibilityKeepAlive.isEnabled(this@MainActivity)) add("无障碍保活")
+            if (!BackgroundRuntime.isIgnoringBatteryOptimizations(this@MainActivity)) add("电池白名单")
+            if (SmsIntakeMode.isNotificationMode(this@MainActivity) && !RcsEnvironmentProbe.isNotificationAccessGranted(this@MainActivity)) {
+                add("通知使用权")
+            }
+        }
+        return when {
+            missing.isEmpty() && extras.isEmpty() -> "运行权限与后台白名单均已就绪"
+            missing.isNotEmpty() -> "待开启：" + (missing + extras).take(4).joinToString("、")
+            else -> "权限已就绪，建议开启：" + extras.joinToString("、")
+        }
+    }
+
+    private fun allRuntimePermissionsForBatch(): Array<String> = buildList {
+        // Order matters on ColorOS/MIUI merged permission dialogs: core SMS/phone first,
+        // then voice/call-log/media so non-core items don't crowd out SMS on small screens.
+        addAll(smsPermissions())
+        addAll(optionalPhoneMetadataPermissions())
+        if (BackgroundRuntime.needsNotificationPermission(Build.VERSION.SDK_INT)) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            add(Manifest.permission.ANSWER_PHONE_CALLS)
+        }
+        add(Manifest.permission.READ_CALL_LOG)
+        add(Manifest.permission.RECORD_AUDIO)
+        add(audioReadPermission())
+    }.distinct().toTypedArray()
+
+    private fun showOneTapPermissionGuideDialog() {
+        val missing = missingAllRuntimePermissions()
+        val missingText = if (missing.isEmpty()) {
+            "全部基础运行时权限均已授予"
+        } else {
+            "待授权：" + missing.joinToString("、") { permissionLabel(it) }
+        }
+        val message = buildString {
+            append("本向导参考双卡助手批量权限申请机制：一次弹窗合并申请所有未授权项，无需逐项点按。\n\n")
+            append(missingText).append("\n\n")
+            append("向导还会依次帮你检查：\n")
+            append("1. 电池优化白名单（直接弹「允许后台运行」确认框）\n")
+            append("2. 无障碍保活\n")
+            append("3. 通知使用权（当前模式：${SmsIntakeMode.shortLabelOf(SmsIntakeMode.current(this@MainActivity))}）\n\n")
+            if (isXiaomiFamily()) {
+                append("【小米/红米澎湃 OS 特别提示】\n")
+                append("若「短信」权限显示灰色、弹「未知来源应用，已拒绝获取敏感权限」，系统弹窗点允许也没用，必须用以下方法之一解除：\n")
+                append("• 点「Root 自动授权」（已 Root 机型一键生效）；\n")
+                append("• 点「复制 ADB 命令」在电脑执行；\n")
+                append("• 或改用「免短信权限模式」彻底绕过短信权限。")
+            } else {
+                append("若某项权限被系统锁定拒绝（如短信权限灰叉），可在被拒后弹窗里用 Root/ADB 授权，或切换「免短信权限模式」。")
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("一键权限引导")
+            .setMessage(message)
+            .setPositiveButton("一键申请") { _, _ ->
+                if (missing.isNotEmpty()) {
+                    requestPermissions(missing, ALL_PERMISSIONS_REQUEST)
+                } else {
+                    Toast.makeText(this, "运行时权限已全部授予，接下来可开启保活项", Toast.LENGTH_SHORT).show()
+                    BackgroundRuntime.requestIgnoreBatteryOptimizationsDialog(this)
+                    refreshStatus()
+                }
+            }
+            .setNeutralButton("澎湃/受限授权") { _, _ ->
+                val targets = missingAllRuntimePermissions().ifEmpty { smsPermissions() }
+                showRestrictedPermissionDialog(targets)
+            }
+            .setNegativeButton("改用免短信权限模式") { _, _ ->
+                switchToNotificationOnlyMode()
+            }
+            .show()
+    }
+
+    private fun showSmsPermissionGuideDialog() {
+        val receiveGranted = isGranted(Manifest.permission.RECEIVE_SMS)
+        val readGranted = isGranted(Manifest.permission.READ_SMS)
+        val msg = buildString {
+            append("应用场景：\n")
+            append("1. 接收短信（RECEIVE_SMS）：新短信到达时立即接收系统广播，毫秒级实时转发，只需此权限即可在极速模式下工作。\n")
+            append("2. 读取短信（READ_SMS）：用于广播未携带卡槽信息时自动补齐 SIM 卡槽、平台远程「查最近短信」，以及短信库补漏。\n\n")
+            append("当前状态：接收 ${if (receiveGranted) "已授予" else "未授予"} · 读取 ${if (readGranted) "已授予" else "未授予"}\n")
+            if (!receiveGranted && SmsIntakeMode.isNotificationMode(this@MainActivity)) {
+                append("\n当前处于「免短信权限模式」，收信由通知使用权负责，可不开短信权限；如需切回极速模式再授予短信权限。")
+            } else if (!receiveGranted) {
+                append("\n若不想开启短信权限（如小米澎湃锁死权限），可点击「免短信权限」改用纯通知模式收信。")
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("短信权限说明")
+            .setMessage(msg)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("去开启") { _, _ ->
+                requestMissingPermissions(smsPermissions(), RECEIVE_SMS_REQUEST)
+            }
+            .setNeutralButton("免短信权限") { _, _ ->
+                switchToNotificationOnlyMode()
+            }
+            .show()
+    }
+
+    private fun smsIntakeModeSummary(): String {
+        val mode = SmsIntakeMode.current(this)
+        return when (mode) {
+            SmsIntakeMode.MODE_NOTIFICATION -> buildString {
+                append("当前：免短信权限模式（通知直收，无需短信权限）")
+                append("\n通知使用权：")
+                append(if (RcsEnvironmentProbe.isNotificationAccessGranted(this@MainActivity)) "已开启" else "未开启，点按设置")
+            }
+            else -> buildString {
+                append("当前：极速模式（广播毫秒直发")
+                if (isGranted(Manifest.permission.READ_SMS)) append("，缺卡槽自动读库补齐")
+                append("）")
+            }
+        }
+    }
+
+    private fun showSmsIntakeModeDialog() {
+        val options = arrayOf(
+            "极速模式（推荐）：广播直发，毫秒级，卡槽准确，需短信权限",
+            "免短信权限模式（模式三）：纯通知使用权直收，无需短信权限，不受小米/OPPO 短信权限锁限制",
+        )
+        val current = SmsIntakeMode.current(this)
+        AlertDialog.Builder(this)
+            .setTitle("选择短信接收模式（互斥，不会双发）")
+            .setSingleChoiceItems(options, current) { dialog, which ->
+                dialog.dismiss()
+                if (which == SmsIntakeMode.MODE_NOTIFICATION) {
+                    switchToNotificationOnlyMode()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("切换到极速模式")
+                        .setMessage(
+                            "极速模式通过系统短信广播毫秒级直发，并使用广播参数/短信库精确识别卡槽。\n\n" +
+                                "需要授予「短信（接收/读取）」权限。若系统锁死短信权限无法授予，请保留免短信权限模式。",
+                        )
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("切换并授权") { _, _ ->
+                            SmsIntakeMode.setMode(this, SmsIntakeMode.MODE_BROADCAST)
+                            runCatching { SmsInboxObserverController.refresh(this) }
+                            requestMissingPermissions(smsPermissions(), RECEIVE_SMS_REQUEST)
+                            refreshStatus()
+                        }
+                        .show()
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun switchToNotificationOnlyMode() {
+        AlertDialog.Builder(this)
+            .setTitle("启用免短信权限模式（模式三）")
+            .setMessage(
+                "启用后：\n" +
+                    "1. 完全不需要「短信」权限，小米澎湃/OPPO 锁死短信权限也能正常收验证码；\n" +
+                    "2. 只走「通知使用权」监听系统短信 App 的通知，收到立即上传（无额外延迟），短信广播和短信库监听会同时停用，绝不会重复推两条；\n" +
+                    "3. 已内置防旧通知倒灌、打码正文拦截和卡槽尽力识别；若希望自动识别接收手机号，只需额外开启「SIM 号码权限（读取手机状态）」，依然不需要短信权限；\n" +
+                    "4. 双卡手机若通知本身不带卡槽参数且两卡都无法区分时，可在平台「设备与 SIM」里手动核对绑定手机号。\n\n" +
+                    "接下来将跳转到系统「通知使用权」页面，请找到并开启「Relay短信转发」。",
+            )
+            .setNegativeButton("取消", null)
+            .setPositiveButton("去开启通知使用权") { _, _ ->
+                SmsIntakeMode.setMode(this, SmsIntakeMode.MODE_NOTIFICATION)
+                refreshStatus()
+                Toast.makeText(this, "已切到免短信权限模式，请在列表开启「Relay短信转发」", Toast.LENGTH_LONG).show()
+                runCatching { RcsEnvironmentProbe.openNotificationAccessSettings(this) }
+                    .onFailure { Toast.makeText(this, "无法打开通知使用权页面，请手动到系统设置开启", Toast.LENGTH_LONG).show() }
+            }
+            .show()
+    }
+
+    private fun overlayPermissionSummary(): String =
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || android.provider.Settings.canDrawOverlays(this)) {
+            "已允许（辅助后台保活）"
+        } else {
+            "未允许（可选，不影响短信接收主流程）"
+        }
+
+    private fun openOverlaySettings() {
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+        }.onFailure {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
+        }
+    }
+
+    private fun isXiaomiFamily(): Boolean {
+        val manufacturer = Build.MANUFACTURER.orEmpty().lowercase(java.util.Locale.ROOT)
+        val brand = Build.BRAND.orEmpty().lowercase(java.util.Locale.ROOT)
+        return manufacturer.contains("xiaomi") || manufacturer.contains("redmi") ||
+            brand.contains("xiaomi") || brand.contains("redmi")
+    }
+
     private fun smsPermissions(): Array<String> = buildList {
         add(Manifest.permission.RECEIVE_SMS)
         add(Manifest.permission.READ_SMS)
@@ -1501,18 +1875,24 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val message = if (denied.isEmpty()) {
+        // When MIUI/HyperOS blocks a runtime permission popup for restricted sideloaded apps,
+        // Android may deliver onRequestPermissionsResult with an empty grantResults array
+        // while the permission remains ungranted. Compute denied from real state as well.
+        val realDenied = permissions.filterNot { isGranted(it) }
+        val message = if (denied.isEmpty() && realDenied.isEmpty()) {
             "权限已授予"
         } else {
-            "未授予：" + denied.joinToString("、")
+            "未授予：" + (realDenied.joinToString("、") { permissionLabel(it) }.ifEmpty { denied.joinToString("、") })
         }
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-        if (denied.isNotEmpty() && permissions.any {
+        if ((denied.isNotEmpty() || realDenied.isNotEmpty()) && permissions.any {
                 it == Manifest.permission.RECEIVE_SMS || it == Manifest.permission.READ_SMS
             }
         ) {
             val stillMissing = permissions.filterNot { isGranted(it) }.toTypedArray()
-            if (stillMissing.isNotEmpty()) showRestrictedPermissionDialog(stillMissing)
+            if (stillMissing.isNotEmpty()) {
+                showRestrictedPermissionDialog(stillMissing)
+            }
         }
         refreshStatus()
     }
@@ -1522,39 +1902,99 @@ class MainActivity : Activity() {
      * 普通弹窗请求会被系统直接拒绝；这里给出直达设置、Root 授权与 ADB 三种出口。
      */
     private fun showRestrictedPermissionDialog(missing: Array<String>) {
+        if (missing.isEmpty()) {
+            refreshStatus()
+            return
+        }
         val labels = missing.joinToString("、") { permissionLabel(it) }
-        AlertDialog.Builder(this)
-            .setTitle("短信权限被系统拦截")
-            .setMessage(
-                "未授予：$labels\n\n" +
-                    "若系统提示「未知来源应用，已拒绝获取敏感权限」（常见于小米 HyperOS / 红米）：\n" +
-                    "1. 点下方「去应用详情开启」，进入后点右上角 ⋮（或权限页右上角 ⋮），开启「允许受限制的设置」，再把短信权限改为允许。\n" +
-                    "2. 若没有该菜单，点「复制 ADB 命令」到电脑执行一次即可永久解除。\n" +
-                    "3. 已 Root 机型可直接点「Root 自动授权」。"
-            )
-            .setPositiveButton("去应用详情开启") { _, _ ->
-                runCatching {
-                    startActivity(
-                        Intent(
-                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:$packageName"),
-                        ),
-                    )
-                }
-            }
-            .setNeutralButton("复制 ADB 命令") { _, _ ->
-                copyAdbGrantCommand(missing)
-            }
-            .setNegativeButton("Root 自动授权") { _, _ ->
-                tryRootGrantPermissions(missing)
-            }
-            .show()
+        val sensitiveHint = if (isXiaomiFamily()) {
+            "【小米澎湃 / MIUI 受限权限解除步骤】\n" +
+                "原因：非小米应用商店安装的 APK 被系统标记为「未知来源应用」，系统自动锁死了「短信」敏感权限（所以权限显示灰色或点了没反应）。\n\n" +
+                "最快解除（任选一种）：\n" +
+                "方法一（Root 机型，3秒搞定）：点下方「Root 自动授权」按钮，在弹出的 Root 授权框点允许，权限立即写入并生效。\n" +
+                "方法二（USB 连电脑，一次永久解除）：点下方「复制 ADB 命令」，在电脑命令行粘贴执行（执行后权限和 AppOps 都会设为允许）。\n" +
+                "方法三（纯手机手动操作）：\n" +
+                "  1. 点「去应用详情开启」进入本应用信息页；\n" +
+                "  2. 点右上角「⋮」（三个点）菜单，开启「允许受限制的设置」（部分机型需先点「权限管理」进去再看右上角 ⋮）；\n" +
+                "  3. 返回后进入「权限管理 → 短信」，把「接收短信 / 读取短信」改为「允许」。\n\n" +
+                "方法四（完全不需要短信权限）：点「改用免短信权限」，只需开「通知使用权」就能收验证码。\n"
+        } else {
+            "未授予：$labels\n\n" +
+                "若系统提示「受限设置」或权限开关变灰，请先开启「允许受限制的设置」，或使用 Root / ADB 授权；也可以改用免短信权限模式。\n"
+        }
+        showMultiActionDialog(
+            title = if (isXiaomiFamily()) "澎湃 OS 权限受限解除引导" else "权限被系统限制引导",
+            message = sensitiveHint,
+            actions = listOf(
+                "Root 自动授权（一键解除）" to true to {
+                    tryRootGrantPermissions(missing)
+                },
+                "去应用详情开启「允许受限制的设置」" to false to {
+                    runCatching {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName"),
+                            ),
+                        )
+                    }
+                },
+                "复制 ADB 授权命令" to false to {
+                    copyAdbGrantCommand(missing)
+                },
+                "改用免短信权限模式（模式三）" to false to {
+                    switchToNotificationOnlyMode()
+                },
+            ),
+        )
+    }
+
+    /** Custom action dialog that never overwrites buttons (Android AlertDialog only allows 1 neutral button). */
+    private fun showMultiActionDialog(
+        title: String,
+        message: String,
+        actions: List<Pair<Pair<String, Boolean>, () -> Unit>>,
+    ) {
+        val scrollView = android.widget.ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), dp(4))
+        }
+        val messageView = TextView(this).apply {
+            text = message
+            textSize = 13.5f
+            setTextColor(Color.parseColor("#374151"))
+            setLineSpacing(dp(2).toFloat(), 1.1f)
+            setTextIsSelectable(true)
+            setPadding(0, 0, 0, dp(8))
+        }
+        box.addView(messageView)
+        scrollView.addView(box)
+        lateinit var dialog: AlertDialog
+        for ((pair, action) in actions) {
+            val (label, primary) = pair
+            box.addView(pillButton(label, primary = primary) {
+                dialog.dismiss()
+                action()
+            })
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(scrollView)
+            .setNegativeButton("关闭", null)
+            .create()
+        dialog.show()
     }
 
     private fun copyAdbGrantCommand(permissions: Array<String>) {
-        val command = permissions.joinToString("\n") { permission ->
-            "adb shell pm grant $packageName $permission"
+        val lines = ArrayList<String>()
+        for (permission in permissions) {
+            val opShort = permission.removePrefix("android.permission.").lowercase(java.util.Locale.ROOT)
+            lines.add("adb shell pm grant $packageName $permission")
+            lines.add("adb shell appops set $packageName $opShort allow")
+            lines.add("adb shell appops set $packageName android:$opShort allow")
         }
+        val command = lines.joinToString("\n")
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
         clipboard.setPrimaryClip(android.content.ClipData.newPlainText("adb-grant", command))
         Toast.makeText(this, "已复制 ${permissions.size} 条 ADB 授权命令", Toast.LENGTH_LONG).show()
@@ -1565,8 +2005,10 @@ class MainActivity : Activity() {
         Thread {
             val script = buildString {
                 for (permission in permissions) {
+                    val opShort = permission.removePrefix("android.permission.").lowercase(java.util.Locale.ROOT)
                     appendLine("pm grant $packageName $permission")
-                    appendLine("appops set $packageName ${permission.removePrefix("android.permission.")} allow 2>/dev/null")
+                    appendLine("appops set $packageName $opShort allow 2>/dev/null")
+                    appendLine("appops set $packageName android:$opShort allow 2>/dev/null")
                 }
                 appendLine("exit")
             }
@@ -1604,6 +2046,13 @@ class MainActivity : Activity() {
     private fun smsPermissionSummary(): String {
         val receive = isGranted(Manifest.permission.RECEIVE_SMS)
         val read = isGranted(Manifest.permission.READ_SMS)
+        if (SmsIntakeMode.isNotificationMode(this)) {
+            return if (receive && read) {
+                "短信权限：已授予（当前为免短信权限模式，收信走通知直收）"
+            } else {
+                "短信权限：未授予（不影响当前「免短信权限模式」收信）"
+            }
+        }
         return when {
             receive && read -> "短信权限：已授予（接收 + 读取）"
             receive -> "短信权限：已授予接收（READ_SMS 未授予，仅影响“查询最近短信”）"
@@ -1821,6 +2270,7 @@ class MainActivity : Activity() {
         const val READ_SMS_REQUEST = 1005
         const val VOICE_CALL_REQUEST = 1006
         const val IMAGE_PICK_REQUEST = 1007
+        const val ALL_PERMISSIONS_REQUEST = 1008
         const val MAX_QR_IMAGE_BYTES = 16 * 1024 * 1024
         const val MAX_QR_DECODE_SIDE = 1600
         const val REMINDER_PREFERENCES = "background_setup_reminder"

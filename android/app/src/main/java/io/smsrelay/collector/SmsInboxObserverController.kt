@@ -59,7 +59,10 @@ object SmsInboxObserverController {
 
     fun ensureStarted(context: Context) {
         val appContext = context.applicationContext
-        if (!RcsFallbackSettings.isDbObserverEnabled(appContext) || !hasReadSms(appContext)) {
+        if (SmsIntakeMode.isNotificationMode(appContext) ||
+            !RcsFallbackSettings.isDbObserverEnabled(appContext) ||
+            !hasReadSms(appContext)
+        ) {
             stop(appContext)
             return
         }
@@ -113,7 +116,10 @@ object SmsInboxObserverController {
         val appContext = context.applicationContext
         if (!registered) {
             ensureStarted(appContext)
-        } else if (!RcsFallbackSettings.isDbObserverEnabled(appContext) || !hasReadSms(appContext)) {
+        } else if (SmsIntakeMode.isNotificationMode(appContext) ||
+            !RcsFallbackSettings.isDbObserverEnabled(appContext) ||
+            !hasReadSms(appContext)
+        ) {
             stop(appContext)
         } else {
             handler?.removeCallbacks(pollRunnable)
@@ -168,7 +174,9 @@ object SmsInboxObserverController {
 
     private fun pollNowInternal() {
         val appContext = appContextHolder ?: return
-        if (!registered || !RcsFallbackSettings.isDbObserverEnabled(appContext) || !hasReadSms(appContext)) {
+        if (!registered || SmsIntakeMode.isNotificationMode(appContext) ||
+            !RcsFallbackSettings.isDbObserverEnabled(appContext) || !hasReadSms(appContext)
+        ) {
             return
         }
         val platformConfigured = SmsRelayRuntime.config(appContext) != null

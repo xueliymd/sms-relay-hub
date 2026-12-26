@@ -37,6 +37,7 @@ object SmsSubscriptionHintResolver {
         "slot",
         "slot_id",
         "slotId",
+        "phone_id",
         "sim_slot",
         "simSlot",
     )

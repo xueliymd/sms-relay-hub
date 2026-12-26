@@ -371,14 +371,14 @@ class MainActivity : AppCompatActivity() {
         val baseUrl = currentBaseUrl ?: return
         val screen = DashboardScreen(
             context = this,
-            onPlatform = { showTab(Tab.PLATFORM, preserveStatus = false) },
-            onMessages = { showTab(Tab.MESSAGES, preserveStatus = false) },
+            onPlatform = { showTab(Tab.PLATFORM, preserveStatus = true, resetScroll = false) },
+            onMessages = { showTab(Tab.MESSAGES, preserveStatus = true, resetScroll = false) },
             onVoice = {
-                showTab(Tab.VOICE, preserveStatus = false)
+                showTab(Tab.VOICE, preserveStatus = true, resetScroll = false)
                 loadVoiceOverview()
             },
-            onDevices = { showTab(Tab.DEVICES, preserveStatus = false) },
-            onApi = { showTab(Tab.API, preserveStatus = false) },
+            onDevices = { showTab(Tab.DEVICES, preserveStatus = true, resetScroll = false) },
+            onApi = { showTab(Tab.API, preserveStatus = true, resetScroll = false) },
             onLogout = ::logout,
             onRefresh = ::refreshCurrentTab,
         )
@@ -394,6 +394,7 @@ class MainActivity : AppCompatActivity() {
             onBulkDelete = ::bulkDeleteMessages,
             onRetention = ::runRetentionCleanup,
             onSearch = ::searchMessages,
+            onClearDeviceSms = ::confirmClearDevicePlatformSmsFromMessage,
         )
         screen.warningText.text = if (baseUrl.secure) "" else "警告：当前使用 HTTP，账号密码和短信内容未被传输加密"
         screen.warningText.visibility = if (baseUrl.secure) View.GONE else View.VISIBLE
@@ -409,8 +410,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTab(tab: Tab, preserveStatus: Boolean = true, resetScroll: Boolean = false) {
+        // Preserve each tab's last scroll position by default. Only explicit user-driven
+        // filter resets pass resetScroll = true (handled in selectDevice/selectSim).
+        val effectiveReset = resetScroll
         selectedTab = tab
-        val effectiveReset = resetScroll || !preserveStatus
         dashboard?.highlightTab(tab.navLabel)
         dashboard?.configureHeader(tab.headerTitle, tab.headerSubtitle)
         val content = when (tab) {
@@ -456,6 +459,8 @@ class MainActivity : AppCompatActivity() {
                 onRefreshCommands = { device -> loadDeviceCommands(listOf(device.id)) },
                 onDeleteCommand = ::deleteDeviceCommand,
                 onClearCommands = ::clearDeviceCommands,
+                onClearPlatformSms = ::clearDevicePlatformSms,
+                onOpenDevicePlatformSms = ::openDevicePlatformSms,
             ).render(devices, simProfiles)
             Tab.API -> ApiScreen(this).render(
                 requireNotNull(currentBaseUrl),
@@ -672,7 +677,57 @@ class MainActivity : AppCompatActivity() {
             }
         }
         addCardTo(root, releasesCard)
+
+        // 参考双卡助手首页底部「配置信息」+「复制」：生成不含密码/Token 的排障摘要，一键复制发给管理员核对。
+        val configSnapshot = buildConfigSnapshotText()
+        val configCard = sectionCard(
+            this,
+            "配置信息（排障摘要）",
+            iconRes = R.drawable.ic_info,
+            subtitle = "汇总当前平台连接、设备与语音引擎状态，不含密码或密钥",
+            rightView = compactButton(this, "复制") { copyText(configSnapshot) }.apply {
+                contentDescription = "复制平台配置摘要"
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(40))
+            },
+        )
+        configCard.addMatch(
+            TextView(this).apply {
+                text = configSnapshot
+                textSize = 12f
+                setTextColor(uiColor(UiColors.TEXT_PRIMARY))
+                typeface = android.graphics.Typeface.MONOSPACE
+                setLineSpacing(dp(2).toFloat(), 1.08f)
+                setTextIsSelectable(true)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = roundedBg(this@MainActivity, "#F8FAFC", UiColors.BORDER_STRONG, 12)
+            },
+            topMarginDp = 10,
+        )
+        addCardTo(root, configCard)
         return pageScroll(this, root)
+    }
+
+    private fun buildConfigSnapshotText(): String {
+        val json = org.json.JSONObject()
+        json.put("platform_url", currentBaseUrl?.value ?: "未连接")
+        json.put("platform_version", runtime?.platformVersion ?: "未知")
+        json.put("https_enabled", runtime?.httpsEnabled == true)
+        json.put("database_backend", runtime?.databaseBackend ?: "未知")
+        json.put("realtime_status", connectionLabel())
+        json.put("device_total", devices.size)
+        json.put("device_active", devices.count { it.active })
+        json.put("device_online", devices.count { it.online })
+        val types = devices.filter { it.active }.groupingBy { it.clientType }.eachCount()
+        val typeObj = org.json.JSONObject()
+        types.forEach { (k, v) -> typeObj.put(k, v) }
+        json.put("device_by_type", typeObj)
+        json.put("voice_local_ready", voiceAsrSummary?.localReady == true)
+        json.put("voice_primary_engine", voiceAsrSummary?.primaryEngine ?: "未知")
+        val latestAndroid = ReleasePolicy.latest(releases["android"].orEmpty())
+        json.put("collector_latest_release", latestAndroid?.versionName ?: "未发布")
+        json.put("manager_version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        json.put("server_time", runtime?.serverTime ?: "未知")
+        return runCatching { json.toString(2) }.getOrDefault(json.toString())
     }
 
     private fun compactCopyButton(value: String, description: String): Button =
@@ -969,7 +1024,7 @@ class MainActivity : AppCompatActivity() {
         if (messageKeyword.isNotBlank()) {
             searchMessages(messageKeyword)
         } else {
-            showTab(Tab.MESSAGES, preserveStatus = false)
+            showTab(Tab.MESSAGES, preserveStatus = true, resetScroll = true)
         }
     }
 
@@ -981,7 +1036,7 @@ class MainActivity : AppCompatActivity() {
         if (messageKeyword.isNotBlank()) {
             searchMessages(messageKeyword)
         } else {
-            showTab(Tab.MESSAGES, preserveStatus = false)
+            showTab(Tab.MESSAGES, preserveStatus = true, resetScroll = true)
         }
     }
 
@@ -1533,7 +1588,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deleteMessage(message: AdminMessage) {
-        confirm("删除短信", "删除这条来自 ${message.sender} 的短信？此操作不可恢复。", destructive = true) {
+        confirm("删除云端短信", "删除平台服务器上这条来自 ${message.sender} 的云端记录？不会删除手机本地短信，此操作不可恢复。", destructive = true) {
             runAdminOp({ client, token -> client.deleteMessage(token, message.id) }) {
                 timeline.remove(message.id)
                 if (messageKeyword.isNotBlank()) {
@@ -1541,8 +1596,9 @@ class MainActivity : AppCompatActivity() {
                     dashboard?.connectionText?.text = "短信已删除，正在同步最新搜索结果"
                 } else {
                     dashboard?.connectionText?.text = "短信已删除"
-                    if (selectedTab == Tab.MESSAGES) showTab(Tab.MESSAGES)
+                    if (selectedTab == Tab.MESSAGES) showTab(Tab.MESSAGES, resetScroll = false)
                 }
+                Toast.makeText(this, "已删除该条云端短信记录", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -1578,8 +1634,9 @@ class MainActivity : AppCompatActivity() {
                     dashboard?.connectionText?.text = "已删除 $deleted 条短信，正在同步最新搜索结果"
                 } else {
                     dashboard?.connectionText?.text = "已批量删除 $deleted 条短信"
-                    if (selectedTab == Tab.MESSAGES) showTab(Tab.MESSAGES)
+                    if (selectedTab == Tab.MESSAGES) showTab(Tab.MESSAGES, resetScroll = false)
                 }
+                Toast.makeText(this, "已批量删除 $deleted 条云端短信记录", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -1609,21 +1666,99 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deleteDeviceCommand(device: AdminDevice, command: DeviceCommand) {
-        confirm("删除指令记录", "确认删除「${device.name}」的这条指令记录？", destructive = true) {
+        confirm(
+            "删除指令记录",
+            "确认删除「${device.name}」的这条指令记录（含该指令的回传结果）？不影响平台「短信记录」和手机本地短信。",
+            destructive = true,
+        ) {
             runAdminOp({ client, token -> client.deleteDeviceCommand(token, device.id, command.id) }) {
                 deviceCommands = deviceCommands + (device.id to deviceCommands[device.id].orEmpty().filterNot { it.id == command.id })
+                if (selectedTab == Tab.DEVICES) showTab(Tab.DEVICES, resetScroll = false)
                 dashboard?.connectionText?.text = "已删除该指令记录"
-                if (selectedTab == Tab.DEVICES) showTab(Tab.DEVICES)
+                Toast.makeText(this, "已删除该指令记录", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     private fun clearDeviceCommands(device: AdminDevice) {
-        confirm("清空指令记录", "确认清空「${device.name}」的全部远程指令记录？", destructive = true) {
+        confirm(
+            "清空远程指令记录",
+            "确认清空「${device.name}」的全部远程指令记录（含「查最近短信」指令回传明细）？\n\n" +
+                "注意：这里只删除指令记录，不删除已上报到中转平台的短信记录（清平台短信请点旁边的「清除平台短信」），也不删手机本地短信。",
+            destructive = true,
+        ) {
             runAdminOp({ client, token -> client.clearDeviceCommands(token, device.id) }) { count ->
                 deviceCommands = deviceCommands + (device.id to emptyList())
-                dashboard?.connectionText?.text = "已清空 $count 条指令记录"
-                if (selectedTab == Tab.DEVICES) showTab(Tab.DEVICES)
+                if (selectedTab == Tab.DEVICES) {
+                    showTab(Tab.DEVICES, preserveStatus = true, resetScroll = false)
+                }
+                dashboard?.connectionText?.text = "已清空 $count 条远程指令记录（已保持当前位置）"
+                Toast.makeText(this, "已清空 $count 条指令记录", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** 清除平台服务器上该设备的短信记录（非手机本地、非指令记录）。 */
+    private fun clearDevicePlatformSms(device: AdminDevice) {
+        confirm(
+            "清除平台云端短信记录",
+            "将删除短信中转平台服务器上「${device.name}」的全部短信记录（含未加载出的历史旧记录和对应取码池条目），不可恢复！\n\n" +
+                "• 不会删除手机本地的短信；\n" +
+                "• 不会删除远程控制指令记录；\n" +
+                "• 其他设备的短信不受影响。\n\n确认清除该设备在平台上的全部短信？",
+            destructive = true,
+        ) {
+            runAdminOp({ client, token -> client.deleteDeviceMessages(token, device.id) }) { deleted ->
+                timeline.removeForDevice(device.id)
+                if (messageKeyword.isNotBlank()) {
+                    searchResults = searchResults.filterNot { it.deviceId == device.id }
+                }
+                if (selectedTab == Tab.DEVICES) {
+                    showTab(Tab.DEVICES, preserveStatus = true, resetScroll = false)
+                }
+                dashboard?.connectionText?.text = "已清除平台云端「${device.name}」的 $deleted 条短信记录（未删手机本地）"
+                Toast.makeText(this, "已清除平台云端 $deleted 条短信记录", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun openDevicePlatformSms(device: AdminDevice) {
+        if (messageKeyword.isNotBlank()) clearSearchState()
+        selectedDeviceId = device.id
+        selectedSimSlot = null
+        resetMessageHistory()
+        restartMessageSocket()
+        // Load full first page immediately so the SMS tab shows server records (not empty timeline).
+        val client = currentClient ?: return
+        val token = currentToken ?: return
+        worker.execute {
+            val page = runCatching { client.messages(token, device.id, null, cursor = null, limit = 500) }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (client !== currentClient || token != currentToken) return@runOnUiThread
+                timeline.merge(page)
+                messageHistoryOffset = page.size
+                messageHistoryHasMore = page.size >= 500
+                showTab(Tab.MESSAGES, preserveStatus = true, resetScroll = true)
+            }
+        }
+    }
+
+    private fun confirmClearDevicePlatformSmsFromMessage(message: AdminMessage) {
+        val device = devices.firstOrNull { it.id == message.deviceId }
+        if (device != null) {
+            clearDevicePlatformSms(device)
+        } else {
+            confirm(
+                "清除该平台设备记录",
+                "将删除平台服务器上设备 ${message.deviceId} 的全部云端短信记录（不删手机本地），确认清除？",
+                destructive = true,
+            ) {
+                val deviceId = message.deviceId
+                runAdminOp({ client, token -> client.deleteDeviceMessages(token, deviceId) }) { deleted ->
+                    timeline.removeForDevice(deviceId)
+                    dashboard?.connectionText?.text = "已清除平台云端 $deleted 条短信记录（未删手机本地）"
+                    if (selectedTab == Tab.MESSAGES) showTab(Tab.MESSAGES, resetScroll = false)
+                }
             }
         }
     }

@@ -2250,6 +2250,18 @@ async def bulk_delete_messages(
     return {"deleted": store.delete_messages(message_ids)}
 
 
+@router.delete("/admin/devices/{device_id}/messages")
+async def delete_device_messages(
+    device_id: UUID,
+    source: str | None = None,
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, int]:
+    """Clear platform-side message records for a device without touching phone-local SMS."""
+    require_admin(x_admin_token)
+    deleted = await asyncio.to_thread(store.delete_device_messages, device_id, source)
+    return {"deleted": deleted}
+
+
 @router.get("/admin/otps")
 async def list_otps(x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
     require_admin(x_admin_token)

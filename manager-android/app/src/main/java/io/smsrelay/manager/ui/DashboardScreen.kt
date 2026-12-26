@@ -230,29 +230,78 @@ class DashboardScreen(
     fun show(view: View, pageKey: String = "", resetScroll: Boolean = false) {
         if (content.childCount == 1 && content.getChildAt(0) === view) return
         val currentKey = shownKey
-        if (!resetScroll && currentKey != null && currentKey == pageKey && pageKey.isNotEmpty()) {
-            findVerticalScroller(content.getChildAt(0))?.let { tabScrollPositions[pageKey] = it.scrollY }
+        // Always remember the current tab's scroll position before detaching its view — both when
+        // switching to a different tab AND when re-rendering the same tab after a button click.
+        if (currentKey != null && currentKey.isNotEmpty()) {
+            captureScrollPosition(content.getChildAt(0))?.let { tabScrollPositions[currentKey] = it }
         }
         content.removeAllViews()
         content.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         shownKey = pageKey
         pendingScrollKey = pageKey
         val saved = if (!resetScroll && pageKey.isNotEmpty()) tabScrollPositions[pageKey] ?: 0 else 0
-        view.post {
-            if (pendingScrollKey == pageKey && saved > 0) {
-                findVerticalScroller(view)?.scrollTo(0, saved)
+        if (saved <= 0) return
+        // Restore BEFORE first draw, after child views have been measured/laid out.
+        // Plain view.post{} ran before ScrollView child height was known, so scrollTo(0, saved)
+        // got clamped to 0 and every action appeared to jump to the top.
+        val treeObserver = view.viewTreeObserver
+        val listener = object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnPreDrawListener(this)
+                if (pendingScrollKey == pageKey) {
+                    restoreScrollPosition(view, saved)
+                }
+                return true
+            }
+        }
+        treeObserver.addOnPreDrawListener(listener)
+    }
+
+    private fun captureScrollPosition(root: View?): Int? {
+        if (root is android.widget.ScrollView) return root.scrollY
+        if (root is android.widget.AbsListView) {
+            val child = root.getChildAt(0)
+            val first = root.firstVisiblePosition
+            return if (child == null) first * 10000 else first * 10000 + (-child.top).coerceAtLeast(0)
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                captureScrollPosition(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun restoreScrollPosition(root: View?, saved: Int) {
+        if (root == null) return
+        if (root is android.widget.ScrollView) {
+            root.scrollTo(0, saved)
+            return
+        }
+        if (root is android.widget.AbsListView) {
+            val pos = (saved / 10000).coerceAtLeast(0)
+            val topOffset = (saved % 10000).coerceAtLeast(0)
+            if (root.count > 0) root.setSelectionFromTop(pos.coerceAtMost(root.count - 1), -topOffset)
+            return
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                if (containsScroller(root.getChildAt(i))) {
+                    restoreScrollPosition(root.getChildAt(i), saved)
+                    return
+                }
             }
         }
     }
 
-    private fun findVerticalScroller(root: View?): android.widget.ScrollView? {
-        if (root is android.widget.ScrollView) return root
+    private fun containsScroller(root: View?): Boolean {
+        if (root is android.widget.ScrollView || root is android.widget.AbsListView) return true
         if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
-                findVerticalScroller(root.getChildAt(i))?.let { return it }
+                if (containsScroller(root.getChildAt(i))) return true
             }
         }
-        return null
+        return false
     }
 
     private fun buildNavItem(context: Context, label: String, iconRes: Int, action: () -> Unit): NavItemViews {

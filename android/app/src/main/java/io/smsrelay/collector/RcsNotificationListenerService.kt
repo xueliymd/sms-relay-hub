@@ -37,7 +37,7 @@ class RcsNotificationListenerService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         listenerConnected = false
         super.onListenerDisconnected()
-        if (RcsFallbackSettings.isNotifEnabled(this)) {
+        if (RcsFallbackSettings.isNotifEnabled(this) || SmsIntakeMode.isNotificationMode(this)) {
             runCatching {
                 requestRebind(ComponentName(this, RcsNotificationListenerService::class.java))
             }
@@ -60,7 +60,8 @@ class RcsNotificationListenerService : NotificationListenerService() {
 
     private fun handlePosted(sbn: StatusBarNotification) {
         val appContext = applicationContext
-        if (!RcsFallbackSettings.isNotifEnabled(appContext)) return
+        val notifOnlyMode = SmsIntakeMode.isNotificationMode(appContext)
+        if (!notifOnlyMode && !RcsFallbackSettings.isNotifEnabled(appContext)) return
         if (sbn.packageName == packageName) return
         // Skip work profile / dual-app user notifications to avoid cross-profile surprises.
         if (sbn.userId != 0) return
@@ -82,6 +83,17 @@ class RcsNotificationListenerService : NotificationListenerService() {
         val allowedPackages = RcsEnvironmentProbe.messagingPackages(appContext)
         if (sbn.packageName !in allowedPackages) return
 
+        // Baseline barrier for mode switches: even if this service was already connected hours
+        // ago (so onListenerConnected won't fire again), never replay shade notifications posted
+        // before the user switched into pure notification mode.
+        if (notifOnlyMode) {
+            val changedAt = SmsIntakeMode.modeChangedAtMs(appContext)
+            if (changedAt > 0L && sbn.postTime in 1 until (changedAt - 5_000L)) {
+                RcsFallbackSettings.recordHistorySkipped(appContext)
+                return
+            }
+        }
+
         val nowMs = System.currentTimeMillis()
         val extracted = RcsNotificationParser.extract(notification)
         val fresh = freshnessGuard.selectFresh(
@@ -98,11 +110,17 @@ class RcsNotificationListenerService : NotificationListenerService() {
 
         val hintSubId = readSubscriptionHint(notification)
         val hintSlot = readSlotHint(notification)
+        val delayMs = if (notifOnlyMode) {
+            // Pure notification mode: deliver immediately (like SMSHelper mode 3), no settle wait.
+            0L
+        } else {
+            RcsMessageCore.NOTIFICATION_SETTLE_DELAY_MS
+        }
         for ((sender, body) in fresh.messages) {
             try {
                 settleExecutor.schedule(
-                    { runCatching { deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot) } },
-                    RcsMessageCore.NOTIFICATION_SETTLE_DELAY_MS,
+                    { runCatching { deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot, notifOnlyMode) } },
+                    delayMs,
                     TimeUnit.MILLISECONDS,
                 )
             } catch (_: RuntimeException) {
@@ -117,23 +135,24 @@ class RcsNotificationListenerService : NotificationListenerService() {
         body: String,
         subId: Int?,
         slotHint: Int?,
+        notifOnlyMode: Boolean,
     ) {
-        if (!RcsFallbackSettings.isNotifEnabled(appContext)) return
+        if (!notifOnlyMode && !RcsFallbackSettings.isNotifEnabled(appContext)) return
         if (!RcsEnvironmentProbe.isNotificationAccessGranted(appContext)) return
         if (RcsMessageCore.isRedactedOrMasked(body)) {
             RcsFallbackSettings.recordRedactedSkipped(appContext)
             return
         }
-        if (SmsRelayRuntime.config(appContext) == null) {
-            SmsRelayStatusStore(appContext).record("失败：尚未配置设备")
-            return
-        }
         val nowMs = System.currentTimeMillis()
-        if (isAlreadyInSmsInbox(appContext, body, nowMs)) {
+        if (!notifOnlyMode && isAlreadyInSmsInbox(appContext, body, nowMs)) {
             // Ordinary SMS already written to Telephony inbox: let broadcast/observer upload it
             // with exact sub_id, phone-number sender and full untruncated body.
             SmsCrossChannelDeduplicator.checkAndMark(appContext, sender, body, nowMs)
             RcsFallbackSettings.recordDedupSkipped(appContext)
+            return
+        }
+        if (SmsRelayRuntime.config(appContext) == null) {
+            SmsRelayStatusStore(appContext).record("失败：尚未配置设备")
             return
         }
         if (SmsCrossChannelDeduplicator.checkAndMark(appContext, sender, body, nowMs)) {

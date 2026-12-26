@@ -30,7 +30,8 @@ object RcsFallbackSettings {
         // Default OFF (1.0.36+): on ColorOS/MIUI 5G messages usually also emit SMS_RECEIVED with
         // exact SIM/sub_id, while notification summaries rewrite text, arrive seconds later and
         // lack reliable sub_id — breaking phone-number-scoped OTP scripts and duplicating records.
-        prefs(context).getBoolean(KEY_NOTIF_ENABLED, false)
+        // In pure notification intake mode (免短信权限模式), notification delivery is mandatory.
+        SmsIntakeMode.isNotificationMode(context) || prefs(context).getBoolean(KEY_NOTIF_ENABLED, false)
 
     fun setNotifEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_NOTIF_ENABLED, enabled).apply()
