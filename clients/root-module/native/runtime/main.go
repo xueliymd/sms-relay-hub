@@ -15,7 +15,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	pathpkg "path"
 	"path/filepath"
 	"runtime"
@@ -55,7 +54,7 @@ type commandExecutor interface {
 type execCommandExecutor struct{}
 
 func (execCommandExecutor) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).Output()
+	return runExternalCommandWithTimeout(ctx, name, args...)
 }
 
 type contentProviderRunner struct {
@@ -1055,6 +1054,25 @@ func (reader *providerReader) scan(ctx context.Context, spool, initialSyncMode s
 	}
 	if err != nil {
 		return err
+	}
+	if len(ids) > 50 {
+		// A stalled/legacy cursor can point months behind and return hundreds of
+		// old rows. Never replay that backlog through slow per-row provider reads.
+		clock := reader.now
+		if clock == nil {
+			clock = time.Now
+		}
+		latestID := cursor.RowID
+		for _, id := range ids {
+			if id > latestID {
+				latestID = id
+			}
+		}
+		reader.lastScanFound = false
+		return writeProviderCursor(reader.cursorPath, providerCursor{
+			ReceivedAtMillis: clock().UnixMilli(),
+			RowID:            latestID,
+		})
 	}
 	reader.lastScanFound = len(ids) > 0
 	events, err := reader.readScanEvents(ctx, ids, cursor, watermarkOK)

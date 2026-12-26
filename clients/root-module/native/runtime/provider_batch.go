@@ -15,7 +15,7 @@ type batchFieldRunner interface {
 
 var (
 	smsBatchProjection = []string{
-		"_id", "address", "body", "date", "slot_index", "sub_id", "subscription_id", "sim_id",
+		"_id", "address", "body", "date", "sub_id", "subscription_id", "sim_id",
 	}
 	smsBaseProjection      = []string{"_id", "address", "body", "date"}
 	contentColumnNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

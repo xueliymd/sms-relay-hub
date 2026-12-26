@@ -91,7 +91,10 @@ cleanup() {
 		reader_pid_value=$(cat "$READER_PID_PATH" 2>/dev/null || true)
 		case "$reader_pid_value" in
 			''|*[!0-9]*) ;;
-			*) kill "$reader_pid_value" >/dev/null 2>&1 || true ;;
+			*)
+				kill "$reader_pid_value" >/dev/null 2>&1 || true
+				kill -9 "$reader_pid_value" >/dev/null 2>&1 || true
+				;;
 		esac
 		rm -f "$READER_PID_PATH" >/dev/null 2>&1 || true
 	fi
@@ -136,8 +139,46 @@ run_reader() {
 		kill "$reader_pid" >/dev/null 2>&1 || true
 		return 1
 	fi
-	wait "$reader_pid"
-	reader_status=$?
+	reader_wait_ticks=0
+	reader_timed_out=0
+	while kill -0 "$reader_pid" >/dev/null 2>&1; do
+		reader_proc_state=$(awk '{print $3}' "/proc/$reader_pid/stat" 2>/dev/null || true)
+		[ "$reader_proc_state" = "Z" ] && break
+		if [ -e "$DISABLED_MARKER" ] || [ "$reader_wait_ticks" -ge 65 ]; then
+			reader_timed_out=1
+			kill "$reader_pid" >/dev/null 2>&1 || true
+			sleep 1 >/dev/null 2>&1 &
+			WAIT_PID=$!
+			wait "$WAIT_PID" >/dev/null 2>&1 || true
+			WAIT_PID=
+			kill -9 "$reader_pid" >/dev/null 2>&1 || true
+			break
+		fi
+		sleep 1 >/dev/null 2>&1 &
+		WAIT_PID=$!
+		# USR1 wakeups may interrupt this inner wait; never abandon reader_pid.
+		wait "$WAIT_PID" >/dev/null 2>&1 || true
+		WAIT_PID=
+		reader_wait_ticks=$((reader_wait_ticks + 1))
+	done
+	reader_status=0
+	while true; do
+		wait "$reader_pid"
+		reader_status=$?
+		if ! kill -0 "$reader_pid" >/dev/null 2>&1; then
+			break
+		fi
+		# wait was interrupted by a signal trap while reader_pid is still alive.
+		if [ "$reader_timed_out" = "1" ] || [ -e "$DISABLED_MARKER" ]; then
+			kill -9 "$reader_pid" >/dev/null 2>&1 || true
+			wait "$reader_pid" >/dev/null 2>&1 || true
+			reader_status=1
+			break
+		fi
+	done
+	if [ "$reader_timed_out" = "1" ]; then
+		reader_status=1
+	fi
 	rm -f "$READER_PID_PATH" >/dev/null 2>&1 || true
 	return "$reader_status"
 }

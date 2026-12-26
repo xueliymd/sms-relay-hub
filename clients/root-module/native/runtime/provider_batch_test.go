@@ -101,7 +101,7 @@ func TestContentProviderReadRowsFallsBackProjectionAndExpandsWhere(t *testing.T)
 		baseCall := executor.calls[1]
 		wantFull := []string{
 			"/system/bin/content", "query", "--uri", "content://sms/inbox", "--user", "10",
-			"--projection", "_id,address,body,date,slot_index,sub_id,subscription_id,sim_id",
+			"--projection", "_id,address,body,date,sub_id,subscription_id,sim_id",
 			"--where", wantWhere,
 		}
 		wantBase := append([]string(nil), wantFull...)

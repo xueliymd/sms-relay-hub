@@ -53,9 +53,9 @@
    Push-Location clients/root-module/native/runtime
    go test ./...
    $env:GOOS = "linux"; $env:GOARCH = "arm64"
-   go build -trimpath -ldflags="-s -w" -o ../../bin/runtime-linux-arm64 .
+   go build -tags sqlite_fallback -trimpath -ldflags="-s -w" -o ../../bin/runtime-linux-arm64 .
    $env:GOARCH = "arm"; $env:GOARM = "7"
-   go build -trimpath -ldflags="-s -w" -o ../../bin/runtime-linux-arm .
+   go build -tags sqlite_fallback -trimpath -ldflags="-s -w" -o ../../bin/runtime-linux-arm .
    Pop-Location
    # 修改 clients/root-module/module.prop 的 version / versionCode 后：
    .\clients\root-module\pack.ps1

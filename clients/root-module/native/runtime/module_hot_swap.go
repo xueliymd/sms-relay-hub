@@ -212,6 +212,22 @@ func stopModuleWorkerForHotSwap(ctx context.Context, opts *moduleHotSwapOptions)
 		}
 	}
 	waitPIDsExit(opts, childPIDs, 3*time.Second)
+	// Previous workers interrupted during `wait` can leave unrecorded reader
+	// processes behind. Sweep only this module's `read` processes for our state dir.
+	readerDir := strings.ReplaceAll(filepath.Join(opts.StateDir, "reader"), "'", "")
+	cleanupScript := `for d in /proc/[0-9]*; do
+  [ "$d" = "/proc/$$" ] && continue
+  cmd=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null || true)
+  case "$cmd" in
+    *sms-relay-runtime*\ read\ *--state-dir\ ` + readerDir + `*)
+      pid=${d#/proc/}
+      kill -TERM "$pid" 2>/dev/null || true
+      ;;
+  esac
+done`
+	_, _ = opts.Runner(ctx, "sh", "-c", cleanupScript)
+	time.Sleep(200 * time.Millisecond)
+	_, _ = opts.Runner(ctx, "sh", "-c", strings.ReplaceAll(cleanupScript, "kill -TERM", "kill -KILL"))
 	_ = os.Remove(filepath.Join(runDir, "worker.pid"))
 	return nil
 }
