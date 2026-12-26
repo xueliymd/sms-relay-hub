@@ -115,6 +115,69 @@ class RelayAdminClientTest {
         assertEquals("GET", request.method)
         assertFalse(request.path.orEmpty().contains("device_id="))
         assertTrue(request.path.orEmpty().contains("limit=500"))
+        assertEquals(null, request.requestUrl?.queryParameter("keyword"))
+    }
+
+    @Test
+    fun passesTrimmedKeywordOnlyWhenNonBlank() {
+        server.enqueue(json("[]"))
+        server.enqueue(json("[]"))
+        server.enqueue(json("[]"))
+
+        client.messages("session-token", "device-1", 0, null, limit = 500, offset = 500, keyword = "  验证码  ")
+        client.messages("session-token", null, null, null, keyword = "   ")
+        client.messages("session-token", null, null, null, keyword = null)
+
+        val keywordRequest = server.takeRequest()
+        assertTrue(keywordRequest.requestUrl?.queryParameterNames?.contains("keyword") == true)
+        assertEquals("验证码", keywordRequest.requestUrl?.queryParameter("keyword"))
+        assertEquals("device-1", keywordRequest.requestUrl?.queryParameter("device_id"))
+        assertEquals("0", keywordRequest.requestUrl?.queryParameter("sim_slot"))
+        assertEquals("500", keywordRequest.requestUrl?.queryParameter("offset"))
+        assertEquals("500", keywordRequest.requestUrl?.queryParameter("limit"))
+        assertEquals(null, server.takeRequest().requestUrl?.queryParameter("keyword"))
+        assertEquals(null, server.takeRequest().requestUrl?.queryParameter("keyword"))
+    }
+
+    @Test
+    fun summarizesAndPreservesRecentSmsCommandResultJson() {
+        server.enqueue(
+            json(
+                """
+                [
+                  {
+                    "id": "cmd-1",
+                    "device_id": "device-1",
+                    "command_type": "query_recent_sms",
+                    "status": "completed",
+                    "result": {
+                      "count": 2,
+                      "messages": [
+                        {"sender": "106****", "body": "验证码 123456", "received_at": 1700000000},
+                        {"sender": "10086", "body": "话费提醒", "received_at": 1700000060}
+                      ]
+                    },
+                    "created_at": "2026-09-01T08:00:00Z"
+                  },
+                  {
+                    "id": "cmd-2",
+                    "device_id": "device-1",
+                    "command_type": "query_recent_sms",
+                    "status": "completed",
+                    "result": {"error": "permission_denied", "message": "未授予读取短信权限"},
+                    "created_at": "2026-09-01T08:01:00Z"
+                  }
+                ]
+                """.trimIndent(),
+            ),
+        )
+
+        val commands = client.deviceCommands("session-token", "device-1")
+
+        assertEquals("读取到最近短信 2 条（明细见下方）", commands[0].resultSummary)
+        assertTrue(commands[0].resultJson.orEmpty().contains("验证码 123456"))
+        assertEquals("设备返回失败：未授予读取短信权限", commands[1].resultSummary)
+        assertTrue(commands[1].resultJson.orEmpty().contains("permission_denied"))
     }
 
     @Test

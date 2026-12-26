@@ -1,34 +1,35 @@
 package io.smsrelay.manager.ui
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.Editable
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.AbsListView
-import android.widget.ArrayAdapter
+import android.widget.AdapterView
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.Spinner
 import android.widget.TextView
+import io.smsrelay.manager.R
 import io.smsrelay.manager.model.AdminDevice
 import io.smsrelay.manager.model.AdminMessage
 import io.smsrelay.manager.time.MessageTime
 
-/**
- * 短信页：实时连接状态 + 筛选 + 消息管理 + 短信记录列表。
- *
- * 排版要点（2026-09-12 优化）：上方三块（连接状态/筛选/消息管理）原先各占一张
- * 大卡片，加上重复的"实时短信"标题，把屏幕吃掉大半，列表只剩约一行高，
- * 单条短信（含正文与多个按钮）根本看不全。现在：
- *   - 删掉与页头重复的"实时短信"大标题；
- *   - 连接状态由卡片降为一行小字；
- *   - 筛选去掉了"设备/SIM"两个标签行，两个下拉并排一行；
- *   - 消息管理的两个按钮并排一行。
- * 省下的高度全部让给列表（weight=1），单条短信可完整展示。
- */
 class MessageScreen(
     private val context: Context,
     onDevice: (String?) -> Unit,
@@ -39,32 +40,93 @@ class MessageScreen(
     onDelete: (AdminMessage) -> Unit,
     onBulkDelete: () -> Unit,
     onRetention: () -> Unit,
+    private val onSearch: (String) -> Unit = {},
 ) {
     private val deviceLabels = mutableListOf("全部设备")
-    private val deviceAdapter = compactSpinnerAdapter(deviceLabels)
-    private val simAdapter = compactSpinnerAdapter(listOf("全部 SIM", "SIM1", "SIM2"))
-    private val statusText = TextView(context).apply {
-        textSize = 13f
-        setTextColor(Color.rgb(96, 108, 132))
-        setPadding(0, context.dp(2), 0, context.dp(6))
-    }
+    private val deviceAdapter = styledSpinnerAdapter(context, deviceLabels)
+    private val simAdapter = styledSpinnerAdapter(context, listOf("全部 SIM", "SIM1", "SIM2"))
     private val countText = TextView(context).apply {
-        textSize = 16f
-        setTypeface(typeface, Typeface.BOLD)
-        setTextColor(Color.rgb(25, 39, 67))
-        setPadding(0, context.dp(6), 0, context.dp(2))
+        textSize = 15f
+        setTypeface(null, Typeface.BOLD)
+        setTextColor(uiColor(UiColors.TEXT_PRIMARY))
+        includeFontPadding = false
     }
-    private val emptyText = bodyText(context, "暂无短信记录")
-    private val loadMoreButton = Button(context)
+    private val searchErrorText = TextView(context).apply {
+        textSize = 12f
+        setTextColor(uiColor(UiColors.DANGER))
+        setLineSpacing(context.dp(1).toFloat(), 1.05f)
+        maxLines = 3
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val searchErrorRetryButton = compactButton(context, "重试") {
+        if (!loadingMore) {
+            if (canLoadMore) onLoadMore() else if (activeKeyword.isNotEmpty()) onSearch(activeKeyword)
+        }
+    }.apply {
+        contentDescription = "重试搜索请求"
+    }
+    private val searchErrorBar = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(context.dp(10), context.dp(6), context.dp(8), context.dp(6))
+        background = roundedBg(context, UiColors.DANGER_SOFT, "#FECACA", 12)
+        visibility = View.GONE
+        addView(searchErrorText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(
+            searchErrorRetryButton,
+            LinearLayout.LayoutParams(context.dp(72), context.dp(40)).apply {
+                marginStart = context.dp(8)
+            },
+        )
+    }
+    private val loadMoreButton = secondaryButton(context, "加载更早短信") {
+        if (!loadingMore) onLoadMore()
+    }
+    private val searchInput = styleInput(
+        EditText(context).apply {
+            hint = "搜索正文关键词"
+            inputType = InputType.TYPE_CLASS_TEXT
+        },
+    ).apply {
+        imeOptions = EditorInfo.IME_ACTION_SEARCH
+        contentDescription = "正文关键词搜索输入框"
+        background = roundedBg(context, "#F8FAFC", UiColors.BORDER_STRONG, 12)
+        addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = updateClearButtonState()
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
+        setOnEditorActionListener { _, actionId, event ->
+            val enterDown = event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || enterDown) {
+                submitSearch()
+                true
+            } else {
+                false
+            }
+        }
+    }
+    private val searchButton = actionButton(context, "搜索") { submitSearch() }
+    private val clearSearchButton = secondaryButton(context, "清除") { clearSearch() }
+    private val loadMoreFooter = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(context.dp(2), context.dp(4), context.dp(2), context.dp(12))
+        addView(loadMoreButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(42)))
+    }
+    private val emptyView = buildEmptyView()
     private val messageAdapter = MessageAdapter(onCopy, onToggleRead, onDelete)
     private lateinit var deviceSpinner: Spinner
     private lateinit var simSpinner: Spinner
+    private lateinit var messageListView: ListView
+    private lateinit var emptyTitleText: TextView
+    private lateinit var emptySubtitleText: TextView
     private var devices: List<AdminDevice> = emptyList()
     private var selectedDeviceId: String? = null
     private var selectedSimSlot: Int? = null
     private var canLoadMore = false
     private var loadingMore = false
     private var suppressSpinnerCallbacks = false
+    private var activeKeyword = ""
 
     val view: View = buildView(onDevice, onSim, onLoadMore, onBulkDelete, onRetention)
 
@@ -73,24 +135,59 @@ class MessageScreen(
         selectedDeviceId: String?,
         selectedSimSlot: Int?,
         messages: List<AdminMessage>,
-        status: String,
         canLoadMore: Boolean,
         loadingMore: Boolean,
+        keyword: String = "",
+        searchError: String? = null,
     ) {
         this.devices = devices
         this.selectedDeviceId = selectedDeviceId
         this.selectedSimSlot = selectedSimSlot
         this.canLoadMore = canLoadMore
         this.loadingMore = loadingMore
+        this.activeKeyword = keyword.trim()
 
-        statusText.text = status
-        countText.text = "短信记录（${messages.size}）"
+        countText.text = if (activeKeyword.isNotEmpty()) "搜索结果（${messages.size}）" else "短信记录（${messages.size}）"
         messageAdapter.submit(messages)
-        emptyText.visibility = if (messages.isEmpty()) View.VISIBLE else View.GONE
-        loadMoreButton.visibility = if (canLoadMore) View.VISIBLE else View.GONE
-        loadMoreButton.text = if (loadingMore) "正在加载更早短信…" else "加载更早短信"
+        val hasMessages = messages.isNotEmpty()
+        val showInlineSearchError = hasMessages && activeKeyword.isNotEmpty() && !searchError.isNullOrBlank()
+        searchErrorBar.visibility = if (showInlineSearchError) View.VISIBLE else View.GONE
+        if (showInlineSearchError) {
+            searchErrorText.text = "加载搜索结果失败：$searchError"
+        }
+        val initialSearchLoading = activeKeyword.isNotEmpty() && loadingMore && !hasMessages
+        messageListView.visibility = if (hasMessages) View.VISIBLE else View.GONE
+        emptyView.visibility = if (hasMessages) View.GONE else View.VISIBLE
+        loadMoreFooter.visibility = if (canLoadMore && hasMessages && !showInlineSearchError) View.VISIBLE else View.GONE
+        loadMoreButton.text = when {
+            loadingMore && activeKeyword.isNotEmpty() -> "正在加载搜索结果…"
+            loadingMore -> "正在加载更早短信…"
+            activeKeyword.isNotEmpty() -> "加载更多搜索结果"
+            else -> "加载更早短信"
+        }
         loadMoreButton.isEnabled = !loadingMore
+        loadMoreButton.alpha = if (loadingMore) 0.6f else 1f
+        if (activeKeyword.isNotEmpty()) {
+            when {
+                initialSearchLoading -> {
+                    emptyTitleText.text = "正在搜索…"
+                    emptySubtitleText.text = "正在按正文关键词「$activeKeyword」搜索全库短信"
+                }
+                searchError != null -> {
+                    emptyTitleText.text = "搜索失败"
+                    emptySubtitleText.text = searchError
+                }
+                else -> {
+                    emptyTitleText.text = "未找到包含该关键词的短信"
+                    emptySubtitleText.text = "关键词：$activeKeyword（仅匹配短信正文）"
+                }
+            }
+        } else {
+            emptyTitleText.text = "暂无短信记录"
+            emptySubtitleText.text = "收到新短信后会实时显示，也可调整设备或 SIM 筛选条件"
+        }
         refreshSpinners()
+        updateClearButtonState()
     }
 
     private fun buildView(
@@ -100,43 +197,98 @@ class MessageScreen(
         onBulkDelete: () -> Unit,
         onRetention: () -> Unit,
     ): View {
-        val root = vertical(context, 10)
-
-        // 一行小字代替原来的"连接状态"卡片（页头已有同一句状态，不重复展示）。
-        root.addMatch(statusText)
-
-        // 筛选：两个下拉并排一行，不再各带一行标签。
-        val filterRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        filterRow.addView(deviceFilter(onDevice), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        filterRow.addView(simFilter(onSim), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        addCardTo(root, compactCard().apply { addMatch(filterRow) })
-
-        // 消息管理：两个按钮并排一行。
-        val opsRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        opsRow.addView(
-            actionButton(context, "批量删除当前列表") { onBulkDelete() },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-        )
-        opsRow.addView(
-            actionButton(context, "数据保留清理") { onRetention() },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-        )
-        addCardTo(root, compactCard().apply { addMatch(opsRow) })
-
-        root.addMatch(countText)
-        emptyText.visibility = View.GONE
-        root.addMatch(emptyText)
-        loadMoreButton.setOnClickListener {
-            if (!loadingMore) onLoadMore()
+        val root = vertical(context, 0).apply {
+            setPadding(context.dp(16), context.dp(2), context.dp(16), context.dp(4))
         }
+
+        val filterCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(12))
+            background = roundedBg(context, UiColors.SURFACE, UiColors.BORDER, 16)
+        }
+        val searchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(searchInput, LinearLayout.LayoutParams(0, context.dp(44), 1f))
+            addView(
+                searchButton,
+                LinearLayout.LayoutParams(context.dp(64), context.dp(42)).apply {
+                    marginStart = context.dp(8)
+                },
+            )
+            addView(
+                clearSearchButton,
+                LinearLayout.LayoutParams(context.dp(64), context.dp(42)).apply {
+                    marginStart = context.dp(8)
+                },
+            )
+        }
+        filterCard.addView(searchRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val filterRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+        }
+        filterRow.addView(filterColumn("设备", deviceFilter(onDevice)), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        filterRow.addView(
+            filterColumn("SIM 卡", simFilter(onSim)),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = context.dp(8)
+            },
+        )
+        filterCard.addView(
+            filterRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(8)
+            },
+        )
+        root.addView(
+            filterCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = context.dp(8)
+            },
+        )
+
+        val bulkButton = dangerButton(context, "批量删除", onBulkDelete).apply {
+            contentDescription = "批量删除当前列表"
+        }
+        val retentionButton = secondaryButton(context, "数据保留", onRetention).apply {
+            contentDescription = "数据保留清理"
+        }
+        root.addView(
+            buttonRow(context, bulkButton, retentionButton),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(42)).apply {
+                bottomMargin = context.dp(10)
+            },
+        )
+
+        root.addView(
+            countText,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = context.dp(2)
+                bottomMargin = context.dp(6)
+            },
+        )
+        root.addView(
+            searchErrorBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = context.dp(2)
+                marginEnd = context.dp(2)
+                bottomMargin = context.dp(6)
+            },
+        )
 
         val listView = ListView(context).apply {
             divider = null
             dividerHeight = 0
-            addFooterView(loadMoreButton, null, false)
+            cacheColorHint = Color.TRANSPARENT
+            clipToPadding = false
+            setPadding(0, 0, 0, context.dp(4))
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addFooterView(loadMoreFooter, null, false)
             adapter = messageAdapter
             setOnScrollListener(object : AbsListView.OnScrollListener {
                 override fun onScrollStateChanged(view: AbsListView?, scrollState: Int) = Unit
+
                 override fun onScroll(
                     view: AbsListView?,
                     firstVisibleItem: Int,
@@ -144,48 +296,102 @@ class MessageScreen(
                     totalItemCount: Int,
                 ) {
                     if (canLoadMore && !loadingMore && totalItemCount > 0 &&
+                        !(activeKeyword.isNotEmpty() && searchErrorBar.visibility == View.VISIBLE) &&
                         firstVisibleItem + visibleItemCount >= totalItemCount - 2
                     ) {
                         onLoadMore()
                     }
                 }
             })
+        }.also { messageListView = it }
+        val listContainer = FrameLayout(context).apply {
+            addView(listView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(
+                emptyView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER,
+                ).apply {
+                    marginStart = context.dp(2)
+                    marginEnd = context.dp(2)
+                },
+            )
         }
-        root.addView(
-            listView,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
-        )
+        root.addView(listContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         return root
     }
 
-    /** 紧凑卡片：去掉标题、收窄内边距，仅保留圆角描边。 */
-    private fun compactCard(): LinearLayout = LinearLayout(context).apply {
+    private fun filterColumn(labelText: String, spinner: Spinner): View = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
-        background = android.graphics.drawable.GradientDrawable().apply {
-            setColor(Color.WHITE)
-            cornerRadius = context.dp(10).toFloat()
-            setStroke(context.dp(1), Color.rgb(213, 222, 237))
-        }
+        addView(fieldLabel(context, labelText))
+        addView(
+            spinnerBox(context, spinner),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(44)).apply {
+                topMargin = context.dp(5)
+            },
+        )
     }
 
-    /** 下拉用紧凑布局：15sp 文本 + 小内边距，替代系统默认的偏大行高。 */
-    private fun compactSpinnerAdapter(labels: List<String>): ArrayAdapter<String> =
-        object : ArrayAdapter<String>(context, android.R.layout.simple_spinner_item, labels) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
-                (super.getView(position, convertView, parent) as TextView).apply {
-                    textSize = 15f
-                    setTextColor(Color.rgb(25, 39, 67))
-                    setPadding(context.dp(4), context.dp(2), context.dp(4), context.dp(2))
-                    minHeight = 0
-                }
+    private fun buildEmptyView(): View = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding(context.dp(20), context.dp(22), context.dp(20), context.dp(22))
+        background = roundedBg(context, UiColors.SURFACE, UiColors.BORDER, 16)
+        visibility = View.GONE
+        addView(iconBadge(context, R.drawable.ic_message, boxDp = 48, iconDp = 24, radiusDp = 24))
+        emptyTitleText = TextView(context).apply {
+            text = "暂无短信记录"
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(uiColor(UiColors.TEXT_PRIMARY))
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, context.dp(10), 0, context.dp(4))
         }
+        emptySubtitleText = TextView(context).apply {
+            text = "收到新短信后会实时显示，也可调整设备或 SIM 筛选条件"
+            textSize = 12f
+            setTextColor(uiColor(UiColors.TEXT_MUTED))
+            gravity = Gravity.CENTER
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        addView(emptyTitleText)
+        addView(emptySubtitleText)
+    }
 
-    private fun deviceFilter(onDevice: (String?) -> Unit): View =
+    private fun submitSearch() {
+        val keyword = searchInput.text.toString().trim()
+        hideSearchKeyboard()
+        onSearch(keyword)
+    }
+
+    private fun clearSearch() {
+        searchInput.setText("")
+        searchInput.setSelection(searchInput.text.length)
+        hideSearchKeyboard()
+        onSearch("")
+    }
+
+    private fun hideSearchKeyboard() {
+        searchInput.clearFocus()
+        val inputMethod = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        inputMethod?.hideSoftInputFromWindow(searchInput.windowToken, 0)
+    }
+
+    private fun updateClearButtonState() {
+        val canClear = searchInput.text.toString().isNotEmpty() || activeKeyword.isNotEmpty()
+        clearSearchButton.isEnabled = canClear
+        clearSearchButton.alpha = if (canClear) 1f else 0.45f
+    }
+
+    private fun deviceFilter(onDevice: (String?) -> Unit): Spinner =
         Spinner(context).apply {
             adapter = deviceAdapter
-            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                     if (suppressSpinnerCallbacks) return
                     if (position == 0) {
                         if (selectedDeviceId != null) onDevice(null)
@@ -194,20 +400,22 @@ class MessageScreen(
                         activeDevices.getOrNull(position - 1)?.id?.takeIf { it != selectedDeviceId }?.let(onDevice)
                     }
                 }
-                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
         }.also { deviceSpinner = it }
 
-    private fun simFilter(onSim: (Int?) -> Unit): View =
+    private fun simFilter(onSim: (Int?) -> Unit): Spinner =
         Spinner(context).apply {
             adapter = simAdapter
-            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                     if (suppressSpinnerCallbacks) return
                     val value = listOf<Int?>(null, 0, 1).getOrNull(position)
                     if (value != selectedSimSlot) onSim(value)
                 }
-                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
         }.also { simSpinner = it }
 
@@ -248,46 +456,131 @@ class MessageScreen(
             return messageItem(message, deviceName)
         }
 
-        private fun messageItem(message: AdminMessage, deviceName: String): View =
-            LinearLayout(context).apply {
+        private fun messageItem(message: AdminMessage, deviceName: String): View {
+            val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(0, context.dp(8), 0, context.dp(8))
-                val readLabel = if (message.readAt != null) "已读" else "未读"
-                addMatch(bodyText(context, "$deviceName · ${message.sender} · ${message.simSlot?.let { "SIM" + (it + 1) } ?: "未知 SIM"} · $readLabel"))
-                // 短信时间以设备时间优先（快捷指令 received_at / 消息 Date 字段），
-                // 只展示一个时间；平台入库时间不再并排显示，避免同一条短信出现两个时间。
-                val messageTime = MessageTime.format(message.messageDate ?: message.receivedAt)
-                addMatch(
-                    bodyText(
-                        context,
-                        "短信时间：$messageTime · " +
-                            (message.receivingPhoneMasked ?: "未识别号码"),
-                    ),
-                )
-                addMatch(bodyText(context, message.body ?: "短信正文已清理"))
-                // 验证码单独一行（含号码，长度不定），其余操作合并成一行，
-                // 把纵向空间留给短信正文本身，单条短信才能一屏看全。
-                val otpCode = message.otpCode
-                if (!otpCode.isNullOrBlank()) {
-                    addMatch(actionButton(context, "验证码 " + otpCode) { onCopy(otpCode) })
-                }
-                val actionRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-                val body = message.body
-                if (!body.isNullOrBlank()) {
-                    actionRow.addView(
-                        compactButton(context, "复制短信") { onCopy(body) },
-                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-                    )
-                }
-                actionRow.addView(
-                    compactButton(context, if (message.readAt != null) "标为未读" else "标为已读") { onToggleRead(message) },
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-                )
-                actionRow.addView(
-                    compactButton(context, "删除") { onDelete(message) },
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-                )
-                addMatch(actionRow)
+                setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+                background = roundedBg(context, UiColors.SURFACE, UiColors.BORDER, 16)
             }
+
+            val header = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            header.addView(
+                iconBadge(context, R.drawable.ic_message, boxDp = 40, iconDp = 24),
+                LinearLayout.LayoutParams(context.dp(40), context.dp(40)).apply {
+                    marginEnd = context.dp(11)
+                },
+            )
+            val titleBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            titleBox.addView(TextView(context).apply {
+                text = message.sender
+                textSize = 15.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(uiColor(UiColors.TEXT_PRIMARY))
+                includeFontPadding = false
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            val simLabel = message.simSlot?.let { "SIM${it + 1}" } ?: "未知 SIM"
+            titleBox.addView(TextView(context).apply {
+                text = "$deviceName · $simLabel"
+                textSize = 12f
+                setTextColor(uiColor(UiColors.TEXT_MUTED))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, context.dp(4), 0, 0)
+            })
+            header.addView(titleBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val unread = message.readAt == null
+            header.addView(
+                statusPill(context, if (unread) "未读" else "已读", if (unread) BadgeTone.BLUE else BadgeTone.GRAY),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = context.dp(8)
+                },
+            )
+            card.addView(header)
+
+            val messageTime = MessageTime.format(message.messageDate ?: message.receivedAt)
+            card.addMatch(
+                TextView(context).apply {
+                    text = "$messageTime · 接收 ${message.receivingPhoneMasked ?: "未识别号码"}"
+                    textSize = 12f
+                    setTextColor(uiColor(UiColors.TEXT_MUTED))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                topMarginDp = 8,
+            )
+
+            card.addMatch(
+                TextView(context).apply {
+                    text = message.body ?: "短信正文已清理"
+                    textSize = 14.5f
+                    setTextColor(uiColor(if (message.body.isNullOrBlank()) UiColors.TEXT_MUTED else UiColors.TEXT_PRIMARY))
+                    setLineSpacing(context.dp(2).toFloat(), 1.1f)
+                    setTextIsSelectable(true)
+                },
+                topMarginDp = 6,
+            )
+
+            val otpCode = message.otpCode
+            if (!otpCode.isNullOrBlank()) {
+                val otpRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(context.dp(11), context.dp(8), context.dp(8), context.dp(8))
+                    background = roundedBg(context, UiColors.PRIMARY_SOFT, "#DBEAFE", 12)
+                    setOnClickListener { onCopy(otpCode) }
+                }
+                otpRow.addView(
+                    ImageView(context).apply {
+                        setImageResource(R.drawable.ic_key)
+                        imageTintList = ColorStateList.valueOf(uiColor(UiColors.PRIMARY))
+                    },
+                    LinearLayout.LayoutParams(context.dp(20), context.dp(20)).apply {
+                        marginEnd = context.dp(8)
+                    },
+                )
+                otpRow.addView(
+                    TextView(context).apply {
+                        text = "验证码 $otpCode"
+                        textSize = 15.5f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(uiColor(UiColors.PRIMARY_DARK))
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                otpRow.addView(
+                    compactButton(context, "复制") { onCopy(otpCode) }.apply {
+                        contentDescription = "复制验证码 $otpCode"
+                    },
+                    LinearLayout.LayoutParams(context.dp(64), context.dp(40)).apply {
+                        marginStart = context.dp(8)
+                    },
+                )
+                card.addMatch(otpRow, topMarginDp = 8)
+            }
+
+            val buttons = mutableListOf<Button>()
+            val body = message.body
+            if (!body.isNullOrBlank()) {
+                buttons.add(compactButton(context, "复制短信") { onCopy(body) })
+            }
+            buttons.add(
+                compactButton(context, if (unread) "标为已读" else "标为未读") { onToggleRead(message) },
+            )
+            buttons.add(compactDangerButton(context, "删除") { onDelete(message) })
+            card.addMatch(buttonRow(context, *buttons.toTypedArray()), topMarginDp = 6)
+
+            return LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, 0, context.dp(10))
+                addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+        }
     }
 }

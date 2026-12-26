@@ -32,8 +32,8 @@ WAKE_REQUESTED=0
 WAIT_PID=
 WATCHER_RETRY_AT=0
 MQTT_TOPIC_MAX_BYTES=512
-COMMAND_POLL_INTERVAL_SECONDS=60
-command_poll_fallback_elapsed=60
+COMMAND_POLL_INTERVAL_SECONDS=20
+command_poll_fallback_elapsed=20
 last_command_poll=-1
 case "$WATCHER_IDLE_SECONDS" in
     ''|*[!0-9]*|0) WATCHER_IDLE_SECONDS=1 ;;
@@ -436,6 +436,7 @@ process_claim_message() {
 }
 
 process_inflight_claims() {
+    cleanup_empty_inflight_claim_dirs
     for claim_path in "$INFLIGHT_DIR"/*/*.json; do
         [ -f "$claim_path" ] || continue
         process_claim_message "$claim_path"
@@ -446,7 +447,15 @@ process_inflight_claims() {
             *) return 1 ;;
         esac
     done
+    cleanup_empty_inflight_claim_dirs
     return 0
+}
+
+cleanup_empty_inflight_claim_dirs() {
+    for d in "$INFLIGHT_DIR"/claim.*; do
+        [ -d "$d" ] || continue
+        rmdir "$d" 2>/dev/null || true
+    done
 }
 
 trim_line() {
@@ -521,6 +530,36 @@ parse_scalar_token() {
     return 0
 }
 
+normalize_command_poll_interval() {
+    command_poll_value=${1:-}
+    case "$command_poll_value" in
+        ''|*[!0-9]*)
+            printf '%s\n' 20
+            return 0
+            ;;
+    esac
+    while [ "${#command_poll_value}" -gt 1 ]; do
+        case "$command_poll_value" in
+            0*) command_poll_value=${command_poll_value#?} ;;
+            *) break ;;
+        esac
+    done
+    case ${#command_poll_value} in
+        1|2|3) ;;
+        *)
+            printf '%s\n' 300
+            return 0
+            ;;
+    esac
+    if [ "$command_poll_value" -lt 5 ]; then
+        printf '%s\n' 5
+    elif [ "$command_poll_value" -gt 300 ]; then
+        printf '%s\n' 300
+    else
+        printf '%s\n' "$command_poll_value"
+    fi
+}
+
 # Strict flat config parser: one top-level key per line, exact scalar tokens,
 # unique known keys, and no nested objects, arrays, escapes, or extra fields.
 parse_config() {
@@ -529,9 +568,11 @@ parse_config() {
     seen_hmac_secret=0; seen_source=0; seen_android_user_id=0; seen_initial_sync=0
     seen_poll_interval=0; seen_max_backoff=0; seen_watcher_idle=0; seen_sms_database_path=0; seen_allow_query_battery=0; seen_allow_query_recent_sms=0; seen_allow_trigger_upload=0
     seen_mqtt_broker_url=0; seen_mqtt_topic=0; seen_mqtt_username=0; seen_mqtt_password=0
+    seen_command_poll_interval=0
     config_schema_version=; enabled=; config_base_url=; allow_insecure_local_http=false; transport_mode=http; fallback_to_http=true; config_device_id=
     config_hmac_secret=; configured_source=; android_user_id=; initial_sync_mode=
     poll_interval=; max_backoff=; watcher_idle=1; sms_database_path=; mqtt_broker_url=; mqtt_topic=; mqtt_username=; mqtt_password=; allow_query_battery=false; allow_query_recent_sms=false; allow_trigger_upload=false
+    command_poll_interval_raw=
 
     raw_line=
     while IFS= read -r raw_line || [ -n "$raw_line" ]; do
@@ -551,6 +592,38 @@ parse_config() {
         fi
         has_comma=0; token=$line
         case "$token" in *,) has_comma=1; token=${token%,} ;; esac
+        case "$token" in
+            \"command_poll_interval_seconds\"*)
+                [ "$seen_command_poll_interval" = 0 ] || return 1
+                case "$token" in *:*) ;; *) return 1 ;; esac
+                command_poll_key=${token%%:*}
+                [ "$(trim_line "$command_poll_key")" = '"command_poll_interval_seconds"' ] || return 1
+                seen_command_poll_interval=1
+                command_poll_raw=$(trim_line "${token#*:}")
+                case "$command_poll_raw" in
+                    ''|*\\*|*'{'*|*'}'*|*'['*|*']'*)
+                        return 1
+                        ;;
+                esac
+                case "$command_poll_raw" in
+                    *\"*)
+                        case "$command_poll_raw" in \"*\") ;; *) return 1 ;; esac
+                        command_poll_inner=${command_poll_raw#\"}
+                        command_poll_inner=${command_poll_inner%\"}
+                        case "$command_poll_inner" in *\"*) return 1 ;; esac
+                        command_poll_interval_raw=invalid
+                        ;;
+                    *[!0-9]*)
+                        command_poll_interval_raw=invalid
+                        ;;
+                    *)
+                        command_poll_interval_raw=$command_poll_raw
+                        ;;
+                esac
+                config_fields=$((config_fields + 1)); config_previous_comma=$has_comma
+                continue
+                ;;
+        esac
         parse_scalar_token || return 1
         case "$key" in
             schema_version) [ "$value_type" = integer ] && [ "$seen_schema_version" = 0 ] || return 1; seen_schema_version=1; config_schema_version=$value ;;
@@ -614,6 +687,7 @@ parse_config() {
 
 load_config() {
     parse_config || return 1
+    COMMAND_POLL_INTERVAL_SECONDS=$(normalize_command_poll_interval "$command_poll_interval_raw")
     [ "$configured_source" = "root_module" ] || return 1
     [ "$android_user_id" -ge 0 ] || return 1
     [ "$initial_sync_mode" = "new_only" ] || return 1
@@ -770,7 +844,7 @@ while [ ! -e "$DISABLED_MARKER" ]; do
         continue
     fi
 
-    # 远程控制指令与上报共用常驻 worker，但独立按 60 秒轮询，
+    # 远程控制指令与上报共用常驻 worker，独立按 command_poll_interval_seconds（默认 20 秒）轮询，
     # 避免空闲设备必须等到下一次短信上报才领取管理端指令。
     command_now=$(command_clock_seconds 2>/dev/null || true)
     command_poll_due=0
@@ -791,6 +865,7 @@ while [ ! -e "$DISABLED_MARKER" ]; do
     esac
     if [ "$command_poll_due" = 1 ]; then
         SMS_RELAY_WAKE_HELPER="$MODDIR/system/bin/sms-relay-wake" "$RUNTIME" commands --config "$CONFIG_PATH" >/dev/null 2>&1 || true
+        "$RUNTIME" voice-sync --config "$CONFIG_PATH" --state-dir "$STATE_DIR/run" >/dev/null 2>&1 || true
         case "$command_now" in
             ''|*[!0-9]*) last_command_poll=-1 ;;
             *) last_command_poll=$command_now ;;

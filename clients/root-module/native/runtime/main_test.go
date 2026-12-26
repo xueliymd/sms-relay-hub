@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -915,5 +917,89 @@ func TestHashAndHMACFileMatchBackendVector(t *testing.T) {
 	}
 	if got != "wRuhc6pT3HQ9l_OjOdOqiqYRPREprqlFnPDx219l_H0" {
 		t.Fatalf("signature=%q", got)
+	}
+}
+
+func TestLoadConfigOptionalCommandPollIntervalRawPreserved(t *testing.T) {
+	base := map[string]any{
+		"schema_version": 2, "enabled": true, "base_url": "https://relay.example",
+		"device_id":   "00000000-0000-4000-8000-000000000001",
+		"hmac_secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", "source": "root_module",
+		"android_user_id": 0, "initial_sync_mode": "new_only",
+		"poll_interval_seconds": 3, "max_backoff_seconds": 300, "watcher_idle_seconds": 1,
+	}
+	cases := []struct {
+		name string
+		raw  string
+		set  bool
+	}{
+		{"omitted", "", false},
+		{"integer_20", `20`, true},
+		{"integer_zero", `0`, true},
+		{"integer_over_max", `999`, true},
+		{"string_invalid", `"abc"`, true},
+		{"negative", `-5`, true},
+		{"boolean", `true`, true},
+		{"float", `1.5`, true},
+		{"null", `null`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawMap := map[string]any{}
+			for k, v := range base {
+				rawMap[k] = v
+			}
+			if tc.set {
+				rawMap["command_poll_interval_seconds"] = json.RawMessage(tc.raw)
+			}
+			encoded, err := json.Marshal(rawMap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.json")
+			if err := os.WriteFile(path, encoded, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := loadConfig(path)
+			if err != nil {
+				t.Fatalf("loadConfig rejected %s: %v", tc.raw, err)
+			}
+			if !tc.set {
+				if len(cfg.CommandPollIntervalRaw) != 0 {
+					t.Fatalf("expected empty raw field when omitted, got %s", cfg.CommandPollIntervalRaw)
+				}
+			} else {
+				roundtripPath := filepath.Join(dir, "roundtrip.json")
+				if err := writeConfigAtomic(roundtripPath, cfg); err != nil {
+					t.Fatal(err)
+				}
+				reloaded, err := loadConfig(roundtripPath)
+				if err != nil {
+					t.Fatalf("reloading rewritten config failed: %v", err)
+				}
+				if string(reloaded.CommandPollIntervalRaw) != tc.raw {
+					t.Fatalf("raw field changed on roundtrip: got %s want %s", reloaded.CommandPollIntervalRaw, tc.raw)
+				}
+			}
+
+			if tc.raw == `"abc"` {
+				stateDir := filepath.Join(dir, "state")
+				if err := os.MkdirAll(stateDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				handler := newWebConsoleHandler(path, stateDir, "session-token", "127.0.0.1:35000")
+				updateBody := []byte(`{"enabled":true,"base_url":"https://relay.example","allow_insecure_local_http":false,"transport_mode":"http","fallback_to_http":true,"mqtt_broker_url":"","mqtt_topic":"","mqtt_username":"","mqtt_password":"","device_id":"00000000-0000-4000-8000-000000000001","android_user_id":0,"poll_interval_seconds":3,"max_backoff_seconds":300,"watcher_idle_seconds":1,"sms_database_path":"","allow_query_battery":false,"allow_query_recent_sms":false,"allow_trigger_upload":false,"replace_hmac_secret":false,"hmac_secret":""}`)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, authorizedConsoleRequest(http.MethodPost, "/api/config", "session-token", updateBody))
+				if rec.Code != 200 {
+					t.Fatalf("web config save failed: status=%d body=%s", rec.Code, rec.Body.String())
+				}
+				saved, err := loadConfig(path)
+				if err != nil || string(saved.CommandPollIntervalRaw) != `"abc"` {
+					t.Fatalf("web config save dropped command_poll_interval_seconds: raw=%s err=%v", saved.CommandPollIntervalRaw, err)
+				}
+			}
+		})
 	}
 }

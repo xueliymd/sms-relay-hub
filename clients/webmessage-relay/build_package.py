@@ -22,9 +22,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 NAME = "SMSRelayWebMessage"
 INSTALL_PATH = f"/Library/MobileSubstrate/DynamicLibraries/{NAME}.dylib"
+VOICE_ANSWER_NAME = "SMSRelayVoiceAnswer"
+VOICE_ANSWER_INSTALL_PATH = (
+    f"/Library/MobileSubstrate/DynamicLibraries/{VOICE_ANSWER_NAME}.dylib"
+)
 SYSTEM_LIBRARIES = {
     "/System/Library/Frameworks/Foundation.framework/Foundation",
     "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+    "/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
     "/usr/lib/libobjc.A.dylib",
     "/usr/lib/libSystem.B.dylib",
     "/usr/lib/libsqlite3.dylib",
@@ -71,7 +76,7 @@ def verify_signature(data: bytes, offset: int, length: int) -> int:
     return verified
 
 
-def verify_dylib(data: bytes) -> dict[str, object]:
+def verify_dylib(data: bytes, expected_install_name: str = INSTALL_PATH) -> dict[str, object]:
     magic, cpu, _, file_type, command_count, commands_size, _, _ = struct.unpack_from(
         "<8I", data
     )
@@ -106,7 +111,7 @@ def verify_dylib(data: bytes) -> dict[str, object]:
             else:
                 libraries.append(name)
         cursor += size
-    if minimum != 12 << 16 or install_name != INSTALL_PATH:
+    if minimum != 12 << 16 or install_name != expected_install_name:
         raise ValueError("unexpected deployment target or install name")
     if not libraries or not set(libraries).issubset(SYSTEM_LIBRARIES):
         raise ValueError("unexpected runtime library dependency")
@@ -221,6 +226,8 @@ def verify_deb(data: bytes) -> dict[str, object]:
         "control/md5sums",
         "data" + INSTALL_PATH,
         f"data/Library/MobileSubstrate/DynamicLibraries/{NAME}.plist",
+        "data" + VOICE_ANSWER_INSTALL_PATH,
+        f"data/Library/MobileSubstrate/DynamicLibraries/{VOICE_ANSWER_NAME}.plist",
         "data/usr/share/doc/com.smsrelay.webmessage/README.md",
     }
     if set(contents) != expected:
@@ -248,10 +255,16 @@ def verify_deb(data: bytes) -> dict[str, object]:
     )
     if filter_value["Filter"]["Executables"] != ["WebMessage"]:
         raise ValueError("tweak filter is not limited to WebMessage")
+    voice_filter = plistlib.loads(
+        contents[f"data/Library/MobileSubstrate/DynamicLibraries/{VOICE_ANSWER_NAME}.plist"]
+    )
+    if voice_filter["Filter"]["Executables"] != ["InCallService"]:
+        raise ValueError("voice answer tweak filter is not limited to InCallService")
     for line in contents["control/md5sums"].decode().splitlines():
         checksum, path = line.split("  ", 1)
         if hashlib.md5(contents["data/" + path]).hexdigest() != checksum:
             raise ValueError("Debian content checksum mismatch")
+    verify_dylib(contents["data" + VOICE_ANSWER_INSTALL_PATH], VOICE_ANSWER_INSTALL_PATH)
     return {
         **verify_dylib(contents["data" + INSTALL_PATH]),
         "files": sorted(contents),
@@ -286,7 +299,7 @@ def main() -> None:
     ldid = args.ldid.resolve(strict=True)
     clang = tool(args.toolchain, "clang")
     linker = tool(args.toolchain, "ld64.lld")
-    sources = (ROOT / f"{NAME}Client.m", ROOT / f"{NAME}.m")
+    sources = (ROOT / f"{NAME}Client.m", ROOT / "SMSRelayVoiceSync.m", ROOT / f"{NAME}.m")
     with tempfile.TemporaryDirectory(prefix="smsrelay-ios-build-") as temporary:
         work = Path(temporary)
         objects = []
@@ -347,6 +360,61 @@ def main() -> None:
         binary_data = binary.read_bytes()
         verify_dylib(binary_data)
 
+        voice_obj = work / f"{VOICE_ANSWER_NAME}.o"
+        subprocess.run(
+            [
+                str(clang),
+                "-target",
+                "arm64-apple-ios12.0",
+                "-isysroot",
+                str(sdk),
+                "-fobjc-arc",
+                "-fblocks",
+                "-Os",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wunguarded-availability-new",
+                "-c",
+                str(ROOT / f"{VOICE_ANSWER_NAME}.m"),
+                "-o",
+                str(voice_obj),
+            ],
+            check=True,
+        )
+        voice_binary = work / (VOICE_ANSWER_NAME + ".dylib")
+        subprocess.run(
+            [
+                str(linker),
+                "-dylib",
+                "-arch",
+                "arm64",
+                "-platform_version",
+                "ios",
+                "12.0",
+                "16.5",
+                "-syslibroot",
+                str(sdk),
+                "-install_name",
+                VOICE_ANSWER_INSTALL_PATH,
+                "-framework",
+                "Foundation",
+                "-framework",
+                "CoreFoundation",
+                "-framework",
+                "AVFoundation",
+                "-lobjc",
+                "-lSystem",
+                str(voice_obj),
+                "-o",
+                str(voice_binary),
+            ],
+            check=True,
+        )
+        subprocess.run([str(ldid), "-S", voice_binary.name], cwd=work, check=True)
+        voice_binary_data = voice_binary.read_bytes()
+        verify_dylib(voice_binary_data, VOICE_ANSWER_INSTALL_PATH)
+
     control = (ROOT / "control").read_text(encoding="utf-8").strip() + chr(10)
     version_match = re.search(r"^Version: ([0-9.]+)$", control, re.MULTILINE)
     if (
@@ -359,6 +427,11 @@ def main() -> None:
         INSTALL_PATH.lstrip("/"): (binary_data, 0o755),
         f"Library/MobileSubstrate/DynamicLibraries/{NAME}.plist": (
             (ROOT / (NAME + ".plist")).read_bytes(),
+            0o644,
+        ),
+        VOICE_ANSWER_INSTALL_PATH.lstrip("/"): (voice_binary_data, 0o755),
+        f"Library/MobileSubstrate/DynamicLibraries/{VOICE_ANSWER_NAME}.plist": (
+            (ROOT / (VOICE_ANSWER_NAME + ".plist")).read_bytes(),
             0o644,
         ),
         "usr/share/doc/com.smsrelay.webmessage/README.md": (

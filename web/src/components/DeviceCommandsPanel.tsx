@@ -5,6 +5,8 @@ import {
   DEVICE_COMMAND_LABELS,
   DeviceCommand,
   DeviceCommandType,
+  clearDeviceCommands,
+  deleteDeviceCommand,
   describeCommandResult,
   issueDeviceCommand,
   listDeviceCommands,
@@ -150,6 +152,44 @@ export function DeviceCommandsPanel({
     [activeDevices, deviceId, refresh, token],
   );
 
+  const handleDelete = useCallback(
+    async (command: DeviceCommand) => {
+      if (!deviceId) return;
+      if (!window.confirm("确认删除这条远程指令记录吗？")) {
+        return;
+      }
+      setBusy(true);
+      try {
+        await deleteDeviceCommand(token, deviceId, command.id);
+        await refresh("已删除该指令记录");
+      } catch (error) {
+        setNotice(`删除失败：${String(error)}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [deviceId, refresh, token],
+  );
+
+  const handleClearAll = useCallback(
+    async () => {
+      if (!deviceId || commands.length === 0) return;
+      if (!window.confirm(`确认清空当前设备的全部 ${commands.length} 条指令记录吗？`)) {
+        return;
+      }
+      setBusy(true);
+      try {
+        const res = await clearDeviceCommands(token, deviceId);
+        await refresh(`已清空 ${res.deleted_count} 条指令记录`);
+      } catch (error) {
+        setNotice(`清空失败：${String(error)}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [commands.length, deviceId, refresh, token],
+  );
+
   return (
     <section aria-labelledby="device-commands-title">
       <div className="section-heading">
@@ -160,9 +200,18 @@ export function DeviceCommandsPanel({
             仅支持 Android 应用 / Root 模块；其他客户端没有常驻指令轮询器，不能接收下行指令。
           </span>
         </div>
-        <button className="secondary-button" onClick={() => void refresh()} disabled={busy}>
-          刷新结果
-        </button>
+        <div className="action-row">
+          <button className="secondary-button" onClick={() => void refresh()} disabled={busy}>
+            刷新结果
+          </button>
+          <button
+            className="danger-button"
+            onClick={() => void handleClearAll()}
+            disabled={busy || !deviceId || commands.length === 0}
+          >
+            清空记录
+          </button>
+        </div>
       </div>
 
       <div role="status" className="credential-help" aria-live="polite">
@@ -210,12 +259,13 @@ export function DeviceCommandsPanel({
             <th>状态</th>
             <th>结果</th>
             <th>结束时间</th>
+            <th>操作</th>
           </tr>
         </thead>
         <tbody>
           {commands.length === 0 ? (
             <tr>
-              <td colSpan={5} className="empty-state">
+              <td colSpan={6} className="empty-state">
                 暂无指令记录。选择设备后点击上方的指令按钮下发。
               </td>
             </tr>
@@ -241,6 +291,16 @@ export function DeviceCommandsPanel({
                     )}
                   </td>
                   <td>{command.completed_at ?? "-"}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => void handleDelete(command)}
+                      disabled={busy}
+                    >
+                      删除
+                    </button>
+                  </td>
                 </tr>
               );
             })

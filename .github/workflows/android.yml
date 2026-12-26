@@ -22,7 +22,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify Android CI contract
         shell: pwsh
-        run: ./android/tests/ci_workflow_contract.ps1
+        run: |
+          ./android/tests/ci_workflow_contract.ps1
+          ./android/tests/fast_path_contract.ps1
+          ./android/tests/subscription_snapshot_contract.ps1
+          ./android/tests/rcs_fallback_contract.ps1
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

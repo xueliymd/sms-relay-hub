@@ -11,9 +11,11 @@ import javax.crypto.spec.GCMParameterSpec
 
 class SmsRelayLocalCipher {
     private val secretKey: SecretKey by lazy { loadKey() }
+    private val encryptCipher = ThreadLocal.withInitial { Cipher.getInstance(TRANSFORMATION) }
+    private val decryptCipher = ThreadLocal.withInitial { Cipher.getInstance(TRANSFORMATION) }
 
     fun seal(value: String): String {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
+        val cipher = encryptCipher.get()!!
         cipher.init(Cipher.ENCRYPT_MODE, secretKey)
         return "${encode(cipher.iv)}:${encode(cipher.doFinal(value.toByteArray(Charsets.UTF_8)))}"
     }
@@ -21,7 +23,7 @@ class SmsRelayLocalCipher {
     fun open(value: String): String {
         val parts = value.split(':', limit = 2)
         require(parts.size == 2) { "invalid local ciphertext" }
-        val cipher = Cipher.getInstance(TRANSFORMATION)
+        val cipher = decryptCipher.get()!!
         cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, decode(parts[0])))
         return cipher.doFinal(decode(parts[1])).toString(Charsets.UTF_8)
     }

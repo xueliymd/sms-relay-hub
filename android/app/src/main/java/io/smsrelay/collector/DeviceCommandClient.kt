@@ -8,9 +8,10 @@ import android.os.SystemClock
 import android.provider.Telephony
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.UUID
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 
 data class PendingDeviceCommand(val id: String, val commandType: String)
 
@@ -60,31 +61,26 @@ class DeviceCommandClient {
     private fun request(config: SmsRelayConfig, method: String, path: String, body: String): CommandHttpResponse {
         val timestamp = (System.currentTimeMillis() / 1000L).toString()
         val nonce = UUID.randomUUID().toString()
-        val connection = (URL("${config.baseUrl.trimEnd('/')}$path").openConnection() as HttpURLConnection)
-        return try {
-            connection.requestMethod = method
-            connection.connectTimeout = 5_000
-            connection.readTimeout = 5_000
-            connection.setRequestProperty("X-Device-Id", config.deviceId)
-            connection.setRequestProperty("X-Timestamp", timestamp)
-            connection.setRequestProperty("X-Nonce", nonce)
-            connection.setRequestProperty("X-Signature", SmsRelaySigner.sign(config.hmacSecret, timestamp, nonce, body))
-            if (method != "GET") {
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json")
-                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            }
-            val status = connection.responseCode
-            val text = if (status in 200..299) {
-                connection.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-            } else {
-                ""
-            }
-            CommandHttpResponse(status, text)
-        } finally {
-            connection.disconnect()
+        val builder = Request.Builder()
+            .url("${config.baseUrl.trimEnd('/')}$path")
+            .header("X-Device-Id", config.deviceId)
+            .header("X-Timestamp", timestamp)
+            .header("X-Nonce", nonce)
+            .header("X-Signature", SmsRelaySigner.sign(config.hmacSecret, timestamp, nonce, body))
+        if (method == "GET") {
+            builder.get()
+        } else {
+            builder.header("Content-Type", "application/json")
+                .post(body.toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+        }
+        RelayHttp.client.newCall(builder.build()).execute().use { response ->
+            val bodyText = response.body?.string().orEmpty()
+            val status = response.code
+            return CommandHttpResponse(status, if (status in 200..299) bodyText else "")
         }
     }
+
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 }
 
 data class CommandHttpResponse(val statusCode: Int, val body: String)
@@ -192,8 +188,8 @@ object DeviceCommandExecutor {
 object DeviceCommandPoller {
     private val polling = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    /** 两次轮询之间的最小间隔：短信密集时避免每条短信都多发一次 HTTP 请求。 */
-    private const val MIN_POLL_INTERVAL_MS = 30_000L
+    /** 两次轮询之间的最小间隔：复用 keep-alive 长连接，15 秒防抖既保证指令响应快又控制请求量。 */
+    private const val MIN_POLL_INTERVAL_MS = 15_000L
     @Volatile private var lastPollAt = -MIN_POLL_INTERVAL_MS
 
     fun poll(context: Context) {

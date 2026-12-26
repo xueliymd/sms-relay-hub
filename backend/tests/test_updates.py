@@ -198,3 +198,51 @@ def test_release_catalog_requires_signer_for_apk_artifacts(
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "release_catalog_invalid"
+
+
+def test_manager_latest_generic_latest_and_unsupported_platform_routes(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    catalog = tmp_path / "release-catalog.json"
+    write_catalog(catalog)
+    monkeypatch.setattr(settings, "release_manifest_path", str(catalog))
+
+    manager_default = client.get("/api/v1/releases/manager/latest")
+    assert manager_default.status_code == 200
+    assert manager_default.json()["update_available"] is True
+    assert manager_default.json()["release"]["version_code"] == 1
+    assert manager_default.json()["release"]["platform"] == "manager"
+
+    for current_code in (1, 2, 99):
+        manager_current = client.get(
+            "/api/v1/releases/manager/latest",
+            params={"current_version_code": current_code},
+        )
+        assert manager_current.status_code == 200
+        assert manager_current.json()["update_available"] is False
+        assert manager_current.json()["release"]["version_code"] == 1
+
+    # Explicit /android/latest and /root/latest must not be shadowed by /{platform}/latest,
+    # and /{platform}/history plus /root/update.json must remain reachable.
+    android_latest = client.get("/api/v1/releases/android/latest")
+    root_latest = client.get("/api/v1/releases/root/latest")
+    deploy_latest = client.get("/api/v1/releases/deploy/latest")
+    root_history = client.get("/api/v1/releases/root/history")
+    root_update_json = client.get("/api/v1/releases/root/update.json")
+
+    assert android_latest.status_code == 200
+    assert android_latest.json()["release"]["version_code"] == 10
+    assert root_latest.status_code == 200
+    assert root_latest.json()["release"]["version_code"] == 307
+    assert deploy_latest.status_code == 200
+    assert deploy_latest.json()["release"]["version_code"] == 20260901
+    assert root_history.status_code == 200
+    assert root_history.json()["releases"][0]["version_code"] == 307
+    assert root_update_json.status_code == 200
+    assert root_update_json.json()["versionCode"] == 307
+
+    unknown = client.get("/api/v1/releases/unknown/latest")
+    assert unknown.status_code == 404
+    assert unknown.json()["error"]["code"] == "release_platform_not_supported"

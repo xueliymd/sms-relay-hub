@@ -53,30 +53,51 @@ class SubscriptionSnapshotCacheTest {
     }
 
     @Test
-    fun slotOnlyHintsAreNotCachedAcrossMessages() {
+    fun slotOnlyHintsAreCachedWithinTtl() {
         var lookups = 0
-        val cache = SubscriptionSnapshotCache { _, _ ->
+        var now = 1_000L
+        val cache = SubscriptionSnapshotCache(ttlMillis = 60_000L, clock = { now }) { _, _ ->
             lookups += 1
-            SubscriptionSnapshot(slotIndex = lookups - 1, subscriptionId = lookups)
+            SubscriptionSnapshot(slotIndex = 1, subscriptionId = lookups)
         }
 
-        cache.capture(slotIndexHint = 1, subscriptionIdHint = null)
-        cache.capture(slotIndexHint = 1, subscriptionIdHint = null)
+        val first = cache.capture(slotIndexHint = 1, subscriptionIdHint = null)
+        val second = cache.capture(slotIndexHint = 1, subscriptionIdHint = null)
 
+        assertEquals(first, second)
+        assertEquals(1, lookups)
+        now += 60_000L
+        cache.capture(slotIndexHint = 1, subscriptionIdHint = null)
         assertEquals(2, lookups)
     }
 
     @Test
-    fun missingBroadcastHintsAreNotCachedAcrossMessages() {
+    fun missingBroadcastHintsAreCachedWithinTtlAndClearedOnSimChange() {
         var lookups = 0
-        val cache = SubscriptionSnapshotCache { _, _ ->
+        val cache = SubscriptionSnapshotCache(ttlMillis = 60_000L) { _, _ ->
             lookups += 1
             SubscriptionSnapshot(slotIndex = null, subscriptionId = null)
         }
 
         cache.capture(slotIndexHint = null, subscriptionIdHint = null)
         cache.capture(slotIndexHint = null, subscriptionIdHint = null)
+        assertEquals(1, lookups)
+        cache.clear()
+        cache.capture(slotIndexHint = null, subscriptionIdHint = null)
+        assertEquals(2, lookups)
+    }
 
+    @Test
+    fun distinctSlotsDoNotShareCachedSnapshots() {
+        var lookups = 0
+        val cache = SubscriptionSnapshotCache { slot, _ ->
+            lookups += 1
+            SubscriptionSnapshot(slotIndex = slot, subscriptionId = lookups)
+        }
+        val slot0 = cache.capture(slotIndexHint = 0, subscriptionIdHint = null)
+        val slot1 = cache.capture(slotIndexHint = 1, subscriptionIdHint = null)
+        assertEquals(0, slot0.slotIndex)
+        assertEquals(1, slot1.slotIndex)
         assertEquals(2, lookups)
     }
 }

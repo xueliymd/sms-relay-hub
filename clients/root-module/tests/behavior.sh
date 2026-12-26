@@ -5,7 +5,7 @@ umask 077
 
 HARNESS_ONLY=${HARNESS_ONLY:-all}
 case "$HARNESS_ONLY" in
-    all|uploader-contracts|response-discard|service-marker|service-dependency|action) ;;
+    all|uploader-contracts|response-discard|service-marker|service-dependency|action|inflight-cleanup|command-poll) ;;
     *)
         printf '%s\n' 'FAIL behavior=unknown-harness-case' >&2
         exit 1
@@ -53,6 +53,10 @@ assert_absent() {
     [ ! -e "$1" ] || fail_test "$2"
 }
 
+assert_dir() {
+    [ -d "$1" ] || fail_test "$2"
+}
+
 selected_case() {
     [ "${HARNESS_ONLY:-all}" = all ] || [ "${HARNESS_ONLY:-all}" = "$1" ]
 }
@@ -63,7 +67,8 @@ REAL_LN=$(command -v ln)
 REAL_SED=$(command -v sed)
 REAL_SH=$(command -v sh)
 REAL_SLEEP=$(command -v sleep)
-export REAL_MV REAL_RM REAL_LN REAL_SED REAL_SH REAL_SLEEP
+REAL_DATE=$(command -v date)
+export REAL_MV REAL_RM REAL_LN REAL_SED REAL_SH REAL_SLEEP REAL_DATE
 
 cat > "$STUB_BIN/runtime" <<'EOF'
 #!/bin/sh
@@ -132,6 +137,11 @@ case "${1:-}" in
         ;;
     web-token)
         cat "$SMS_RELAY_STATE_DIR/run/web.token"
+        ;;
+    commands)
+        if [ -n "${HARNESS_CLOCK_QUEUE:-}" ] && [ -f "$SMS_RELAY_STATE_DIR/clock.last" ]; then
+            cat "$SMS_RELAY_STATE_DIR/clock.last" >> "$SMS_RELAY_STATE_DIR/command.times"
+        fi
         ;;
     *) exit 1 ;;
 esac
@@ -277,6 +287,29 @@ if [ "${HARNESS_DISABLE_CONFIG_ON_SLEEP:-0}" = 1 ]; then
     fi
 fi
 exit 0
+EOF
+
+cat > "$STUB_BIN/date" <<'EOF'
+#!/bin/sh
+if [ -n "${HARNESS_CLOCK_QUEUE:-}" ] && [ "${1:-}" = "+%s" ]; then
+    if [ ! -s "$HARNESS_CLOCK_QUEUE" ]; then
+        : > "$SMS_RELAY_STATE_DIR/disabled"
+        cat "$SMS_RELAY_STATE_DIR/clock.last" 2>/dev/null || printf '%s\n' 10000
+        exit 0
+    fi
+    next_value=$($REAL_SED -n '1p' "$HARNESS_CLOCK_QUEUE")
+    $REAL_SED '1d' "$HARNESS_CLOCK_QUEUE" > "$HARNESS_CLOCK_QUEUE.next"
+    $REAL_MV "$HARNESS_CLOCK_QUEUE.next" "$HARNESS_CLOCK_QUEUE"
+    if [ "$next_value" = "STOP" ]; then
+        : > "$SMS_RELAY_STATE_DIR/disabled"
+        cat "$SMS_RELAY_STATE_DIR/clock.last" 2>/dev/null || printf '%s\n' 10000
+        exit 0
+    fi
+    printf '%s\n' "$next_value" > "$SMS_RELAY_STATE_DIR/clock.last"
+    printf '%s\n' "$next_value"
+    exit 0
+fi
+exec "$REAL_DATE" "$@"
 EOF
 
 cat > "$STUB_BIN/reader" <<'EOF'
@@ -920,6 +953,94 @@ if selected_case service-marker; then
     run_service "$READER_STOP_STATE" HARNESS_READER_BLOCK=1 HARNESS_STOP_READER_ON_START=1 || true
     assert_absent "$READER_STOP_STATE/run/reader.pid" reader-pid-retained-after-stop
     printf '%s\n' 'PASS behavior=reader-stop-lifecycle'
+fi
+
+if selected_case inflight-cleanup; then
+    CLEAN_STATE=$(new_service_state inflight-empty-claim-cleanup)
+    mkdir -p \
+        "$CLEAN_STATE/run/inflight/claim.2315.42" \
+        "$CLEAN_STATE/run/inflight/claim.7.2" \
+        "$CLEAN_STATE/run/inflight/claim.9.1" \
+        "$CLEAN_STATE/run/inflight/claim.10.1" \
+        "$CLEAN_STATE/run/inflight/preexisting-empty"
+    write_body "$CLEAN_STATE/run/inflight/claim.9.1/keep.json" keep-in-claim
+    printf '%s' non-json > "$CLEAN_STATE/run/inflight/claim.10.1/note.txt"
+    set_curl_queue "$CLEAN_STATE/curl.queue" 500
+    run_service "$CLEAN_STATE" HARNESS_REQUIRE_INFLIGHT=1 HARNESS_DISABLE_AFTER_UPLOAD_COUNT=1
+    assert_absent "$CLEAN_STATE/run/inflight/claim.2315.42" inflight-empty-claim-dir-not-cleaned
+    assert_absent "$CLEAN_STATE/run/inflight/claim.7.2" second-empty-claim-dir-not-cleaned
+    assert_dir "$CLEAN_STATE/run/inflight/claim.9.1" claim-dir-with-json-deleted
+    assert_file "$CLEAN_STATE/run/inflight/claim.9.1/keep.json" claim-json-deleted
+    assert_dir "$CLEAN_STATE/run/inflight/claim.10.1" nonempty-claim-dir-deleted
+    assert_file "$CLEAN_STATE/run/inflight/claim.10.1/note.txt" claim-nonjson-file-deleted
+    assert_dir "$CLEAN_STATE/run/inflight/preexisting-empty" non-claim-empty-dir-deleted
+    assert_equal inflight-retry-upload-count "$(cat "$CLEAN_STATE/service-upload.count")" 1
+    printf '%s\n' 'PASS behavior=inflight-empty-claim-dir-cleanup'
+fi
+
+if selected_case command-poll; then
+    insert_command_poll_field() {
+        cfg_path=$1
+        json_line=$2
+        if [ -n "$json_line" ]; then
+            awk -v extra="$json_line" '{ print; if ($0 ~ /"watcher_idle_seconds"/) print "  " extra }' "$cfg_path" > "$cfg_path.next"
+            mv "$cfg_path.next" "$cfg_path"
+        fi
+    }
+
+    run_command_poll_case() {
+        poll_label=$1
+        poll_field_line=$2
+        poll_t0=$3
+        poll_probes=$4
+        poll_expected=$5
+        poll_state=$(new_service_state "command-poll-$poll_label")
+        insert_command_poll_field "$poll_state/config.json" "$poll_field_line"
+        poll_queue=$poll_state/clock.queue
+        printf '%s\n' 9000 "$poll_t0" > "$poll_queue"
+        for probe_value in $poll_probes; do
+            printf '%s\n' "$probe_value" >> "$poll_queue"
+        done
+        printf '%s\n' STOP >> "$poll_queue"
+        set_curl_queue "$poll_state/curl.queue" 200
+        run_service "$poll_state" HARNESS_SERVICE_TIMEOUT_SECONDS=120 HARNESS_CLOCK_QUEUE="$poll_queue"
+        poll_actual=
+        if [ -f "$poll_state/command.times" ]; then
+            poll_actual=$(tr '\n' ',' < "$poll_state/command.times")
+            poll_actual=${poll_actual%,}
+        fi
+        assert_equal "command-poll-$poll_label" "$poll_actual" "$poll_expected"
+    }
+
+    run_command_poll_case default-omitted "" 10000 "10004 10005 10019 10020" "10000,10020"
+    run_command_poll_case explicit-20 '"command_poll_interval_seconds": 20,' 20000 "20004 20005 20019 20020" "20000,20020"
+    run_command_poll_case invalid-string '"command_poll_interval_seconds": "abc",' 30000 "30004 30005 30019 30020" "30000,30020"
+    run_command_poll_case invalid-negative '"command_poll_interval_seconds": -5,' 40000 "40004 40005 40019 40020" "40000,40020"
+    run_command_poll_case invalid-bool '"command_poll_interval_seconds": true,' 50000 "50004 50005 50019 50020" "50000,50020"
+    run_command_poll_case clamp-low '"command_poll_interval_seconds": 2,' 60000 "60003 60005" "60000,60005"
+    run_command_poll_case clamp-zero '"command_poll_interval_seconds": 0,' 70000 "70003 70005" "70000,70005"
+    run_command_poll_case clamp-high '"command_poll_interval_seconds": 999,' 80000 "80020 80299 80300" "80000,80300"
+    run_command_poll_case clamp-huge-overflow '"command_poll_interval_seconds": 99999999999999999999999999,' 90000 "90020 90299 90300" "90000,90300"
+    run_command_poll_case custom-45 '"command_poll_interval_seconds": 45,' 100000 "100044 100045" "100000,100045"
+    printf '%s\n' 'PASS behavior=command-poll-interval-clamp-and-default'
+
+    UPL_CHECK=$(new_service_state command-poll-uploader-check)
+    cp "$UPL_CHECK/config.json" "$UPL_CHECK/base.json"
+    insert_command_poll_field "$UPL_CHECK/base.json" '"command_poll_interval_seconds": 45,'
+    assert_check_config_outcome command-poll-int "$UPL_CHECK" "$UPL_CHECK/base.json" 0 ready
+    for invalid_value in '"abc"' '-5' 'true' '1.5' 'null'; do
+        cp "$UPL_CHECK/config.json" "$UPL_CHECK/variant.json"
+        insert_command_poll_field "$UPL_CHECK/variant.json" "\"command_poll_interval_seconds\": $invalid_value,"
+        assert_check_config_outcome "command-poll-uploader-$invalid_value" "$UPL_CHECK" "$UPL_CHECK/variant.json" 0 ready
+    done
+    cp "$UPL_CHECK/config.json" "$UPL_CHECK/dup.json"
+    insert_command_poll_field "$UPL_CHECK/dup.json" '"command_poll_interval_seconds": 45,'
+    insert_command_poll_field "$UPL_CHECK/dup.json" '"command_poll_interval_seconds": 46,'
+    assert_check_config_outcome command-poll-duplicate "$UPL_CHECK" "$UPL_CHECK/dup.json" 1 config_invalid
+    cp "$UPL_CHECK/config.json" "$UPL_CHECK/nested.json"
+    insert_command_poll_field "$UPL_CHECK/nested.json" '"command_poll_interval_seconds": {"x":1},'
+    assert_check_config_outcome command-poll-nested "$UPL_CHECK" "$UPL_CHECK/nested.json" 1 config_invalid
+    printf '%s\n' 'PASS behavior=command-poll-uploader-check-config'
 fi
 
 if [ "${HARNESS_ONLY:-all}" = all ]; then

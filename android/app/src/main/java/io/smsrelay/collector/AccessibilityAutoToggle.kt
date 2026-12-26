@@ -42,11 +42,12 @@ object AccessibilityAutoToggle {
     /** 开启本应用的无障碍服务（需 WRITE_SECURE_SETTINGS）。返回是否成功。 */
     fun enable(context: Context): Boolean {
         if (!canWriteSecureSettings(context)) return false
-        return runCatching {
+        val wrote = runCatching {
             val current = getEnabledServices(context).split(':')
-                .map(String::trim).filter(String::isNotEmpty).toMutableSet()
+                .map(String::trim).filter(String::isNotEmpty).toMutableList()
             val component = "${context.packageName}/${AccessibilityKeepAlive.serviceClassName}"
-            if (component !in current) {
+            val shortComponent = "${context.packageName}/.${AccessibilityKeepAlive.serviceClassName.substringAfterLast('.')}"
+            if (current.none { it == component || it == shortComponent }) {
                 current.add(component)
                 putEnabledServices(context, current.joinToString(":"))
             }
@@ -56,6 +57,7 @@ object AccessibilityAutoToggle {
                 1,
             )
         }.isSuccess
+        return wrote && AccessibilityServiceState.isAccessibilityEnabled(context)
     }
 
     /**
@@ -64,23 +66,29 @@ object AccessibilityAutoToggle {
      */
     fun restart(context: Context): Boolean {
         if (!canWriteSecureSettings(context)) return false
-        return runCatching {
+        val wrote = runCatching {
             val component = "${context.packageName}/${AccessibilityKeepAlive.serviceClassName}"
-            val current = getEnabledServices(context).split(':')
-                .map(String::trim).filter(String::isNotEmpty).toMutableSet()
-            if (component in current) {
-                current.remove(component)
-                putEnabledServices(context, current.joinToString(":"))
+            val shortComponent = "${context.packageName}/.${AccessibilityKeepAlive.serviceClassName.substringAfterLast('.')}"
+            val before = getEnabledServices(context).split(':')
+                .map(String::trim).filter(String::isNotEmpty)
+            val removed = before.filterNot { it == component || it == shortComponent }
+            if (removed.size != before.size) {
+                putEnabledServices(context, removed.joinToString(":"))
                 Thread.sleep(REBIND_DELAY_MS)
             }
-            current.add(component)
-            putEnabledServices(context, current.joinToString(":"))
+            val latest = getEnabledServices(context).split(':')
+                .map(String::trim).filter(String::isNotEmpty).toMutableList()
+            if (latest.none { it == component || it == shortComponent }) {
+                latest.add(component)
+                putEnabledServices(context, latest.joinToString(":"))
+            }
             Settings.Secure.putInt(
                 context.contentResolver,
                 Settings.Secure.ACCESSIBILITY_ENABLED,
                 1,
             )
         }.isSuccess
+        return wrote && AccessibilityServiceState.isAccessibilityEnabled(context)
     }
 
     private const val REBIND_DELAY_MS = 1000L

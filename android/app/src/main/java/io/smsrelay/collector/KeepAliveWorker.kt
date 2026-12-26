@@ -21,7 +21,14 @@ class KeepAliveWorker(
         // 用户已暂停转发：本任务保持静默，不做任何拉起动作。
         if (!RelaySwitch.isEnabled(context)) return Result.success()
         if (SmsRelayRuntime.config(context) != null) {
-            BackgroundRuntime.start(context)
+            BackgroundRuntime.tryStart(context)
+            RelayTileService.requestSync(context)
+            // 周期唤醒顺带排空本地待上报队列（IO 线程，避免阻塞 WorkManager 协程线程）。
+            withContext(Dispatchers.IO) {
+                runCatching { SmsRelayUploadRunner.runOnce(context) }
+                runCatching { VoiceUploadQueue.enqueuePendingSweep(context) }
+            }
+            VoicePolicySync.refreshAsync(context)
             // 周期唤醒顺带拉取远程控制指令，保证没有新短信时指令也能在 15 分钟内被取走
             DeviceCommandPoller.poll(context)
             // 无障碍自愈（对齐 GKD fixA11yService）：仅当用户曾主动开启过无障碍保活、

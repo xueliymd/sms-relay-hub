@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -72,12 +71,7 @@ func wakeCommandWorker(ctx context.Context, executor commandExecutor) error {
 func newDeviceCommandClient(config rootConfig) *deviceCommandClient {
 	return &deviceCommandClient{
 		config: config,
-		http: &http.Client{
-			Timeout: commandHTTPTimeout,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-			},
-		},
+		http:   newAndroidHTTPClient(commandHTTPTimeout),
 	}
 }
 

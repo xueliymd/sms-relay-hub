@@ -349,15 +349,17 @@ func parseIDList(raw []byte, cursor int64, newOnly bool) ([]int64, error) {
 }
 
 type providerReader struct {
-	runner            idRunner
-	fields            fieldRunner
-	simProfiles       simProfileRunner
-	cursorPath        string
-	now               func() time.Time
-	lastScanFound     bool
-	simProfilesLoaded bool
-	simProfilesCache  []simProfile
-	simProfilesErr    error
+	runner             idRunner
+	fields             fieldRunner
+	simProfiles        simProfileRunner
+	stateDir           string
+	cursorPath         string
+	now                func() time.Time
+	lastScanFound      bool
+	simProfilesLoaded  bool
+	simProfilesCacheAt time.Time
+	simProfilesCache   []simProfile
+	simProfilesErr     error
 }
 
 type providerCursor struct {
@@ -387,28 +389,29 @@ type eventMetadata struct {
 }
 
 type rootConfig struct {
-	SchemaVersion          int    `json:"schema_version"`
-	Enabled                bool   `json:"enabled"`
-	BaseURL                string `json:"base_url"`
-	AllowInsecureLocalHTTP bool   `json:"allow_insecure_local_http"`
-	TransportMode          string `json:"transport_mode"`
-	FallbackToHTTP         bool   `json:"fallback_to_http"`
-	MQTTBrokerURL          string `json:"mqtt_broker_url"`
-	MQTTTopic              string `json:"mqtt_topic"`
-	MQTTUsername           string `json:"mqtt_username"`
-	MQTTPassword           string `json:"mqtt_password"`
-	DeviceID               string `json:"device_id"`
-	HMACSecret             string `json:"hmac_secret"`
-	Source                 string `json:"source"`
-	AndroidUserID          int    `json:"android_user_id"`
-	InitialSyncMode        string `json:"initial_sync_mode"`
-	PollIntervalSeconds    int    `json:"poll_interval_seconds"`
-	MaxBackoffSeconds      int    `json:"max_backoff_seconds"`
-	WatcherIdleSeconds     int    `json:"watcher_idle_seconds"`
-	SMSDatabasePath        string `json:"sms_database_path"`
-	AllowQueryBattery      bool   `json:"allow_query_battery"`
-	AllowQueryRecentSMS    bool   `json:"allow_query_recent_sms"`
-	AllowTriggerUpload     bool   `json:"allow_trigger_upload"`
+	SchemaVersion          int             `json:"schema_version"`
+	Enabled                bool            `json:"enabled"`
+	BaseURL                string          `json:"base_url"`
+	AllowInsecureLocalHTTP bool            `json:"allow_insecure_local_http"`
+	TransportMode          string          `json:"transport_mode"`
+	FallbackToHTTP         bool            `json:"fallback_to_http"`
+	MQTTBrokerURL          string          `json:"mqtt_broker_url"`
+	MQTTTopic              string          `json:"mqtt_topic"`
+	MQTTUsername           string          `json:"mqtt_username"`
+	MQTTPassword           string          `json:"mqtt_password"`
+	DeviceID               string          `json:"device_id"`
+	HMACSecret             string          `json:"hmac_secret"`
+	Source                 string          `json:"source"`
+	AndroidUserID          int             `json:"android_user_id"`
+	InitialSyncMode        string          `json:"initial_sync_mode"`
+	PollIntervalSeconds    int             `json:"poll_interval_seconds"`
+	MaxBackoffSeconds      int             `json:"max_backoff_seconds"`
+	WatcherIdleSeconds     int             `json:"watcher_idle_seconds"`
+	CommandPollIntervalRaw json.RawMessage `json:"command_poll_interval_seconds,omitempty"`
+	SMSDatabasePath        string          `json:"sms_database_path"`
+	AllowQueryBattery      bool            `json:"allow_query_battery"`
+	AllowQueryRecentSMS    bool            `json:"allow_query_recent_sms"`
+	AllowTriggerUpload     bool            `json:"allow_trigger_upload"`
 }
 
 type readOptions struct {
@@ -770,6 +773,7 @@ func runProviderRead(ctx context.Context, options readOptions) error {
 		runner:      runner,
 		fields:      runner,
 		simProfiles: runner,
+		stateDir:    options.stateDir,
 		cursorPath:  filepath.Join(options.stateDir, "provider.cursor"),
 	}
 	baseline, err := readProviderCursor(reader.cursorPath)
@@ -885,6 +889,13 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(token)
+	case "rcs-probe":
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage_invalid")
+			os.Exit(2)
+		}
+		report := runRootRCSProbe(context.Background())
+		fmt.Println(marshalRCSProbeJSON(report))
 	case "--self-test":
 		if len(os.Args) != 2 {
 			fmt.Fprintln(os.Stderr, "usage_invalid")
@@ -944,6 +955,35 @@ func main() {
 			fmt.Fprintln(os.Stderr, "command_poll_failed")
 			os.Exit(1)
 		}
+	case "voice-sync":
+		var configPath, stateDir, customDir string
+		for idx := 2; idx < len(os.Args); idx++ {
+			switch os.Args[idx] {
+			case "--config":
+				if idx+1 < len(os.Args) {
+					idx++
+					configPath = os.Args[idx]
+				}
+			case "--state-dir":
+				if idx+1 < len(os.Args) {
+					idx++
+					stateDir = os.Args[idx]
+				}
+			case "--dir":
+				if idx+1 < len(os.Args) {
+					idx++
+					customDir = os.Args[idx]
+				}
+			}
+		}
+		if configPath == "" || stateDir == "" {
+			fmt.Fprintln(os.Stderr, "usage_invalid")
+			os.Exit(2)
+		}
+		if err := runVoiceSync(context.Background(), configPath, stateDir, customDir); err != nil {
+			fmt.Fprintln(os.Stderr, "voice_sync_failed")
+			os.Exit(1)
+		}
 		fmt.Println("commands_complete")
 	case "transport-upload":
 		options, err := parseTransportUploadOptions(os.Args[2:])
@@ -957,6 +997,13 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(status)
+	case "uploader-daemon":
+		if err := runUploaderDaemon(context.Background(), os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "uploader_daemon_failed")
+			os.Exit(1)
+		}
+	case "persistent-upload":
+		os.Exit(runPersistentUpload(os.Args[2:]))
 	default:
 		fmt.Fprintln(os.Stderr, "usage_invalid")
 		os.Exit(2)
@@ -1010,22 +1057,9 @@ func (reader *providerReader) scan(ctx context.Context, spool, initialSyncMode s
 		return err
 	}
 	reader.lastScanFound = len(ids) > 0
-	type eventWithID struct {
-		id    int64
-		event smsEvent
-		when  int64
-	}
-	events := make([]eventWithID, 0, len(ids))
-	for _, id := range ids {
-		event, readErr := reader.readEvent(ctx, id)
-		if readErr != nil {
-			return readErr
-		}
-		when, parseErr := time.Parse(time.RFC3339Nano, event.ReceivedAt)
-		if parseErr != nil {
-			return parseErr
-		}
-		events = append(events, eventWithID{id: id, event: event, when: when.UnixMilli()})
+	events, err := reader.readScanEvents(ctx, ids, cursor, watermarkOK)
+	if err != nil {
+		return err
 	}
 	sort.SliceStable(events, func(i, j int) bool {
 		if events[i].when != events[j].when {
@@ -1084,6 +1118,18 @@ func (reader *providerReader) readEvent(ctx context.Context, id int64) (smsEvent
 	if err != nil || dateMillis < 0 {
 		return smsEvent{}, fmt.Errorf("invalid provider date")
 	}
+	return reader.buildEvent(ctx, rowID, sender, body, dateMillis, func(field string) (string, bool) {
+		return reader.readOptionalField(ctx, id, field)
+	}), nil
+}
+
+func (reader *providerReader) buildEvent(
+	ctx context.Context,
+	rowID int64,
+	sender, body string,
+	dateMillis int64,
+	readOptional func(string) (string, bool),
+) smsEvent {
 	event := smsEvent{
 		SchemaVersion:   1,
 		ClientMessageID: eventID("provider", rowID, dateMillis),
@@ -1095,24 +1141,24 @@ func (reader *providerReader) readEvent(ctx context.Context, id int64) (smsEvent
 			SourceMessageID: strconv.FormatInt(rowID, 10),
 		},
 	}
-	if value, ok := reader.readOptionalField(ctx, id, "slot_index"); ok {
+	if value, ok := readOptional("slot_index"); ok {
 		if slot, err := strconv.Atoi(value); err == nil && slot >= 0 {
 			event.SIMSlot = &slot
 		}
 	}
-	if value, ok := reader.readOptionalField(ctx, id, "sub_id"); ok {
+	if value, ok := readOptional("sub_id"); ok {
 		if subscriptionID, err := strconv.Atoi(value); err == nil && subscriptionID >= 0 {
 			event.Metadata.SubscriptionID = &subscriptionID
 		}
 	}
 	if event.Metadata.SubscriptionID == nil {
-		if value, ok := reader.readOptionalField(ctx, id, "subscription_id"); ok {
+		if value, ok := readOptional("subscription_id"); ok {
 			if subscriptionID, err := strconv.Atoi(value); err == nil && subscriptionID >= 0 {
 				event.Metadata.SubscriptionID = &subscriptionID
 			}
 		}
 	}
-	if value, ok := reader.readOptionalField(ctx, id, "sim_id"); ok {
+	if value, ok := readOptional("sim_id"); ok {
 		event.Metadata.SIMID = parseNonNegativeInt(value)
 	}
 	if reader.simProfiles != nil &&
@@ -1138,15 +1184,11 @@ func (reader *providerReader) readEvent(ctx context.Context, id int64) (smsEvent
 			}
 		}
 	}
-	return event, nil
+	return event
 }
 
 func (reader *providerReader) loadSIMProfiles(ctx context.Context) ([]simProfile, error) {
-	if !reader.simProfilesLoaded {
-		reader.simProfilesCache, reader.simProfilesErr = reader.simProfiles.ListSIMProfiles(ctx)
-		reader.simProfilesLoaded = true
-	}
-	return reader.simProfilesCache, reader.simProfilesErr
+	return reader.loadSIMProfilesCached(ctx)
 }
 
 func (reader providerReader) readOptionalField(ctx context.Context, id int64, field string) (string, bool) {

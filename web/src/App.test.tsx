@@ -449,12 +449,15 @@ test("opens the Android Root tutorial from the device view", async () => {
   expect(screen.getByRole("tab", { name: "Android 应用" })).toHaveAttribute("aria-selected", "true");
   // 教程链接跟随发布目录，不再写死版本号（写死会在下次发版后指向旧包）。
   expect(screen.getByRole("link", { name: "下载 Relay短信转发 1.0.11.apk" })).toHaveAttribute("href", "/assets/releases/android/12/Relay-SMS-Forwarder-1.0.11.apk");
+  expect(screen.getByText(/pref_rcs_maap_enable/)).toBeInTheDocument();
+  expect(screen.getByText((_, element) => element?.tagName === "CODE" && element.textContent?.includes("RECEIVE_SENSITIVE_NOTIFICATIONS") === true)).toBeInTheDocument();
   fireEvent.click(screen.getByRole("tab", { name: "Android Root 模块" }));
   expect(screen.getByRole("tab", { name: "Android Root 模块" })).toHaveAttribute("aria-selected", "true");
   expect(screen.getByRole("link", { name: "下载 sms-relay-root-module-0.3.10.zip" })).toHaveAttribute("href", "/assets/releases/root/22/sms-relay-root-module-0.3.10.zip");
   expect(screen.getByText((_, element) => element?.tagName === "PRE" && element.textContent?.includes("/data/adb/sms-relay/config.json") === true)).toBeInTheDocument();
   expect(screen.getByText((_, element) => element?.className === "tutorial-warning" && element.textContent?.includes("只转发安装并启用模块后收到的新短信") === true)).toBeInTheDocument();
   expect(screen.getByText("arm64-v8a / armeabi-v7a")).toBeInTheDocument();
+  expect(screen.getAllByText(/action\.sh|35000/).length).toBeGreaterThan(0);
 });
 
 test("switches the device tutorial to the iPhone Shortcut workflow", async () => {
@@ -529,7 +532,7 @@ test("shows an installable WebMessage package, safe download QR and the iOS 12 s
   fireEvent.click(screen.getByRole("tab", { name: "iOS 12 WebMessage" }));
 
   expect(screen.getByRole("link", { name: "下载 WebMessage 伴生插件 .deb" })).toHaveAttribute(
-    "href", "/assets/downloads/com.smsrelay.webmessage_0.1.1_iphoneos-arm.deb",
+    "href", "/assets/downloads/com.smsrelay.webmessage_0.2.2_iphoneos-arm.deb",
   );
   expect(await screen.findByRole("img", { name: "WebMessage deb 下载二维码" })).toHaveAttribute("src", expect.stringMatching(/^data:image/));
   expect(screen.getByRole("link", { name: "WebMessage 官方源" })).toHaveAttribute("href", "https://sgtaziz.github.io/repo");

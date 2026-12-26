@@ -55,8 +55,9 @@ parse_config() {
     config_open=0; config_closed=0; config_fields=0; config_previous_comma=0
     seen_schema_version=0; seen_enabled=0; seen_base_url=0; seen_allow_insecure_local_http=0; seen_transport_mode=0; seen_fallback_to_http=0; seen_device_id=0
     seen_hmac_secret=0; seen_source=0; seen_android_user_id=0; seen_initial_sync=0
-    seen_poll_interval=0; seen_max_backoff=0; seen_watcher_idle=0; seen_sms_database_path=0
+    seen_poll_interval=0; seen_max_backoff=0; seen_watcher_idle=0; seen_sms_database_path=0; seen_allow_query_battery=0; seen_allow_query_recent_sms=0; seen_allow_trigger_upload=0
     seen_mqtt_broker_url=0; seen_mqtt_topic=0; seen_mqtt_username=0; seen_mqtt_password=0
+    seen_command_poll_interval=0
     CONFIG_SCHEMA_VERSION=; CONFIG_ENABLED=; BASE_URL=; ALLOW_INSECURE_LOCAL_HTTP=false; TRANSPORT_MODE=http; FALLBACK_TO_HTTP=true; DEVICE_ID=; HMAC_SECRET=
     MQTT_BROKER_URL=; MQTT_TOPIC=; MQTT_USERNAME=; MQTT_PASSWORD=; SOURCE=; ANDROID_USER_ID=; INITIAL_SYNC_MODE=; POLL_INTERVAL=; MAX_BACKOFF=
 
@@ -78,6 +79,29 @@ parse_config() {
         fi
         has_comma=0; token=$line
         case "$token" in *,) has_comma=1; token=${token%,} ;; esac
+        case "$token" in
+            \"command_poll_interval_seconds\"*)
+                [ "$seen_command_poll_interval" = "0" ] || fail "config_invalid"
+                case "$token" in *:*) ;; *) fail "config_invalid" ;; esac
+                command_poll_key=$(trim_line "${token%%:*}")
+                [ "$command_poll_key" = '"command_poll_interval_seconds"' ] || fail "config_invalid"
+                seen_command_poll_interval=1
+                command_poll_raw=$(trim_line "${token#*:}")
+                case "$command_poll_raw" in
+                    ''|*\\*|*'{'*|*'}'*|*'['*|*']'*) fail "config_invalid" ;;
+                esac
+                case "$command_poll_raw" in
+                    *\"*)
+                        case "$command_poll_raw" in \"*\") ;; *) fail "config_invalid" ;; esac
+                        command_poll_inner=${command_poll_raw#\"}
+                        command_poll_inner=${command_poll_inner%\"}
+                        case "$command_poll_inner" in *\"*) fail "config_invalid" ;; esac
+                        ;;
+                esac
+                config_fields=$((config_fields + 1)); config_previous_comma=$has_comma
+                continue
+                ;;
+        esac
         key=; value=; value_type=
         key=$(printf '%s' "$token" | sed -n 's/^[[:space:]]*"\([A-Za-z_][A-Za-z0-9_]*\)"[[:space:]]*:[[:space:]]*"\([^"\\]*\)"[[:space:]]*$/\1/p')
         if [ -n "$key" ]; then
@@ -125,6 +149,9 @@ parse_config() {
             max_backoff_seconds) [ "$value_type" = integer ] && [ "$seen_max_backoff" = 0 ] || fail "config_invalid"; seen_max_backoff=1; MAX_BACKOFF=$value ;;
             watcher_idle_seconds) [ "$value_type" = integer ] && [ "$seen_watcher_idle" = 0 ] || fail "config_invalid"; seen_watcher_idle=1 ;;
             sms_database_path) [ "$value_type" = string ] && [ "$seen_sms_database_path" = 0 ] || fail "config_invalid"; seen_sms_database_path=1 ;;
+            allow_query_battery) [ "$value_type" = boolean ] && [ "$seen_allow_query_battery" = 0 ] || fail "config_invalid"; seen_allow_query_battery=1 ;;
+            allow_query_recent_sms) [ "$value_type" = boolean ] && [ "$seen_allow_query_recent_sms" = 0 ] || fail "config_invalid"; seen_allow_query_recent_sms=1 ;;
+            allow_trigger_upload) [ "$value_type" = boolean ] && [ "$seen_allow_trigger_upload" = 0 ] || fail "config_invalid"; seen_allow_trigger_upload=1 ;;
             *) fail "config_invalid" ;;
         esac
         config_fields=$((config_fields + 1)); config_previous_comma=$has_comma
@@ -468,6 +495,26 @@ signature=$("$RUNTIME" hmac --config "$CONFIG_PATH" --timestamp "$timestamp" --n
 printf '%s' "$signature" | grep -Eq '^[A-Za-z0-9_-]+$' || fail "signature_failed"
 
 if [ "$TRANSPORT_MODE" = "ws" ] || [ "$TRANSPORT_MODE" = "mqtt" ]; then
+    persistent_rc=0
+    persistent_status=$(
+        "$RUNTIME" persistent-upload \
+            --state-dir "$DEFAULT_STATE_DIR" \
+            --config "$CONFIG_PATH" \
+            --endpoint "$BASE_URL" \
+            --transport "$TRANSPORT_MODE" \
+            --timestamp "$timestamp" \
+            --nonce "$nonce" \
+            --signature "$signature" \
+            --idempotency-key "$IDEMPOTENCY_KEY" \
+            --body-file "$BODY_PATH" 2>/dev/null
+    ) || persistent_rc=$?
+    if [ "$persistent_rc" -eq 0 ] && printf '%s' "$persistent_status" | grep -Eq '^[0-9]{3}$'; then
+        printf '%s\n' "$persistent_status"
+        case "$persistent_status" in
+            2??) exit 0 ;;
+            *) exit 1 ;;
+        esac
+    fi
     transport_status=$(
         "$RUNTIME" transport-upload \
             --mode "$TRANSPORT_MODE" \
@@ -482,6 +529,29 @@ if [ "$TRANSPORT_MODE" = "ws" ] || [ "$TRANSPORT_MODE" = "mqtt" ]; then
         exit 0
     fi
     [ "$FALLBACK_TO_HTTP" = "true" ] || fail "upload_failed"
+fi
+
+if [ "$TRANSPORT_MODE" = "http" ]; then
+    persistent_rc=0
+    persistent_status=$(
+        "$RUNTIME" persistent-upload \
+            --state-dir "$DEFAULT_STATE_DIR" \
+            --config "$CONFIG_PATH" \
+            --endpoint "${BASE_URL%/}/api/v1/ingest/messages" \
+            --transport http \
+            --timestamp "$timestamp" \
+            --nonce "$nonce" \
+            --signature "$signature" \
+            --idempotency-key "$IDEMPOTENCY_KEY" \
+            --body-file "$BODY_PATH" 2>/dev/null
+    ) || persistent_rc=$?
+    if [ "$persistent_rc" -eq 0 ] && printf '%s' "$persistent_status" | grep -Eq '^[0-9]{3}$'; then
+        printf '%s\n' "$persistent_status"
+        case "$persistent_status" in
+            2??) exit 0 ;;
+            *) exit 1 ;;
+        esac
+    fi
 fi
 
 endpoint=${BASE_URL%/}/api/v1/ingest/messages

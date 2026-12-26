@@ -1,4 +1,4 @@
-export const WEBMESSAGE_DEB_PATH = "/assets/downloads/com.smsrelay.webmessage_0.1.1_iphoneos-arm.deb";
+export const WEBMESSAGE_DEB_PATH = "/assets/downloads/com.smsrelay.webmessage_0.2.2_iphoneos-arm.deb";
 export const WEBMESSAGE_CONFIG_NAME = "com.smsrelay.webmessage.plist";
 
 function escapeXml(value: string): string {

@@ -1,6 +1,11 @@
 package io.smsrelay.collector
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
+import android.telephony.SubscriptionManager
+import androidx.core.content.ContextCompat
 
 /** Process-local state shared by the SMS receiver and the foreground service. */
 object SmsRelayRuntime {
@@ -26,13 +31,31 @@ object SmsRelayRuntime {
                     appContext = applicationContext
                     SmsRelayDatabase.get(applicationContext)
                     queueRepository = SmsRelayQueueRepository(applicationContext)
-                    snapshotCache = SubscriptionSnapshotCache { slotIndex, subscriptionId ->
+                    val cache = SubscriptionSnapshotCache(
+                        ttlMillis = SUBSCRIPTION_CACHE_TTL_MS,
+                    ) { slotIndex, subscriptionId ->
                         SubscriptionSnapshotProvider(applicationContext).capture(slotIndex, subscriptionId)
                     }
+                    snapshotCache = cache
+                    registerSubscriptionInvalidation(applicationContext, cache)
                 }
             }
         }
         loadConfig(applicationContext)
+    }
+
+    private fun registerSubscriptionInvalidation(context: Context, cache: SubscriptionSnapshotCache) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        runCatching {
+            val manager = context.getSystemService(SubscriptionManager::class.java) ?: return@runCatching
+            manager.addOnSubscriptionsChangedListener(object : SubscriptionManager.OnSubscriptionsChangedListener() {
+                override fun onSubscriptionsChanged() {
+                    cache.clear()
+                }
+            })
+        }
     }
 
     fun config(context: Context): SmsRelayConfig? {
@@ -78,31 +101,43 @@ object SmsRelayRuntime {
             }
         }
     }
+
+    private const val SUBSCRIPTION_CACHE_TTL_MS = 60_000L
 }
 
+@SuppressLint("HardwareIds")
 class SubscriptionSnapshotCache(
+    private val ttlMillis: Long = DEFAULT_TTL_MS,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val loader: (slotIndexHint: Int?, subscriptionIdHint: Int?) -> SubscriptionSnapshot,
 ) {
     private data class Key(val slotIndex: Int?, val subscriptionId: Int?)
+    private data class Entry(val snapshot: SubscriptionSnapshot, val cachedAtElapsedMs: Long)
 
     private val lock = Any()
-    private val values = mutableMapOf<Key, SubscriptionSnapshot>()
+    private val values = mutableMapOf<Key, Entry>()
 
     fun capture(slotIndexHint: Int?, subscriptionIdHint: Int?): SubscriptionSnapshot {
-        if (subscriptionIdHint == null) {
-            return loader(slotIndexHint, null)
-        }
         val key = Key(slotIndexHint, subscriptionIdHint)
+        val now = clock()
         synchronized(lock) {
-            values[key]?.let { return it }
+            values[key]?.let { entry ->
+                val age = now - entry.cachedAtElapsedMs
+                if (age in 0 until ttlMillis) return entry.snapshot
+            }
         }
         val loaded = loader(slotIndexHint, subscriptionIdHint)
         synchronized(lock) {
-            return values.getOrPut(key) { loaded }
+            values[key] = Entry(loaded, clock())
         }
+        return loaded
     }
 
     fun clear() {
         synchronized(lock) { values.clear() }
+    }
+
+    private companion object {
+        const val DEFAULT_TTL_MS = 60_000L
     }
 }

@@ -1,5 +1,11 @@
 package io.smsrelay.collector
 
+import android.annotation.SuppressLint
+import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
@@ -16,24 +22,31 @@ class RelayTileService : TileService() {
 
     override fun onTileAdded() {
         super.onTileAdded()
+        ensureServiceHealthy()
         syncTile()
     }
 
     override fun onStartListening() {
         super.onStartListening()
-        // 自愈：开关是"开"但服务没在跑（被系统杀掉、上次启动被拦），
-        // 展开通知栏时顺手补拉一次。best-effort —— 失败只记日志，
-        // 绝不让异常冒泡（磁贴回调里抛异常会让整个磁贴失灵）。
-        if (RelaySwitch.isEnabled(this) &&
-            !SmsRelayRuntime.serviceActive &&
-            SmsRelayRuntime.config(this) != null
-        ) {
-            runCatching {
-                BackgroundRuntime.start(this)
-                KeepAliveWatchdog.enqueuePeriodicWorker(this)
-            }.onFailure { Log.w(TAG, "磁贴自愈启动失败", it) }
-        }
+        ensureServiceHealthy()
         syncTile()
+    }
+
+    private fun ensureServiceHealthy() {
+        // 自愈：开关是"开"但服务没在跑（被系统杀掉、上次启动被拦），
+        // 磁贴被添加或展开通知栏时顺手补拉一次。best-effort —— 失败只记日志，
+        // 绝不让异常冒泡（磁贴回调里抛异常会让整个磁贴失灵）。
+        runCatching {
+            if (!RelaySwitch.isEnabled(this) || SmsRelayRuntime.config(this) == null) return@runCatching
+            val wasInactive = !SmsRelayRuntime.serviceActive
+            if (wasInactive) {
+                runCatching { BackgroundRuntime.tryStart(this) }
+                    .onFailure { Log.w(TAG, "磁贴自愈启动失败", it) }
+                SmsRelayUploadRunner.trigger(this)
+            }
+            runCatching { KeepAliveWatchdog.enqueuePeriodicWorker(this) }
+            SmsRelayRuntime.config(this)?.let { RelayHttp.warmUpAsync(it.baseUrl) }
+        }
     }
 
     override fun onStopListening() {
@@ -57,18 +70,48 @@ class RelayTileService : TileService() {
     override fun onClick() {
         super.onClick()
         runCatching {
-            if (SmsRelayRuntime.config(this) == null) return@runCatching
+            if (SmsRelayRuntime.config(this) == null) {
+                openMainActivityFromTile()
+                return@runCatching
+            }
             val enable = !RelaySwitch.isEnabled(this)
             RelaySwitch.setEnabled(this, enable)
             if (enable) {
-                BackgroundRuntime.start(this)
+                val started = BackgroundRuntime.tryStart(this)
                 KeepAliveWatchdog.enqueuePeriodicWorker(this)
+                if (!started) {
+                    openMainActivityFromTile(autoResumeAndFinish = true)
+                }
             } else {
                 BackgroundRuntime.stop(this)
                 KeepAliveWatchdog.cancel(this)
             }
         }.onFailure { Log.w(TAG, "磁贴切换失败", it) }
         syncTile()
+    }
+
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun openMainActivityFromTile(autoResumeAndFinish: Boolean = false) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (autoResumeAndFinish) {
+                putExtra(EXTRA_TILE_AUTO_RESUME, true)
+            }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 34) {
+                val pending = PendingIntent.getActivity(
+                    this,
+                    TILE_RESUME_REQUEST_CODE,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                startActivityAndCollapse(pending)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(intent)
+            }
+        }.onFailure { Log.w(TAG, "磁贴拉起主界面失败", it) }
     }
 
     /**
@@ -89,11 +132,32 @@ class RelayTileService : TileService() {
                 running -> "Relay转发运行中"
                 else -> "Relay转发已开启"
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                tile.subtitle = when {
+                    !configured -> "点按去配置"
+                    !enabled -> "已暂停"
+                    running -> "服务活跃"
+                    else -> "恢复中"
+                }
+            }
             tile.updateTile()
         }
     }
 
-    private companion object {
-        const val TAG = "RelayTile"
+    companion object {
+        private const val TAG = "RelayTile"
+        private const val TILE_RESUME_REQUEST_CODE = 2001
+        const val EXTRA_TILE_AUTO_RESUME = "io.smsrelay.collector.extra.TILE_AUTO_RESUME"
+
+        fun requestSync(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                runCatching {
+                    requestListeningState(
+                        context.applicationContext,
+                        ComponentName(context.applicationContext, RelayTileService::class.java),
+                    )
+                }
+            }
+        }
     }
 }

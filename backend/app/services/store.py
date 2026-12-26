@@ -44,12 +44,15 @@ from app.db.models import (
     DeviceModel,
     DeviceNonceModel,
     DeviceSimProfileModel,
+    DeviceVoicePolicyModel,
     ForwardingLogModel,
     ForwardingRuleModel,
     MessageModel,
     OtpModel,
+    VoiceAsrSettingsModel,
 )
 from app.services.otp_parser import code_expiry, extract_code
+from app.services.voice_asr import VOICE_ASR_ENGINES, VoiceAsrConfig, probe_local_asr_runtime
 
 DEVICE_CONTRACTS = {
     "android_app": ("hmac", "android_app"),
@@ -74,6 +77,8 @@ DEVICE_COMMAND_TYPES = {
     "query_recent_sms": "查询设备最近短信摘要",
     "trigger_upload": "触发设备立即上报队列",
 }
+
+VOICE_POLICY_MODES = frozenset({"off", "window", "always", "hybrid"})
 
 # 只有带常驻下行轮询器的客户端才能领取远程指令。iOS Ve 虽然也使用 HMAC，
 # 但 SpringBoard 内没有指令轮询器；合宙 724 等其他 HMAC 客户端同样不支持。
@@ -1431,6 +1436,181 @@ class RelayStore:
                 self._audit(session, "ingest.accepted", message_id)
             return self._message_from_model(message_model), False
 
+    def ingest_voice_message(
+        self,
+        *,
+        device_id: UUID | str,
+        client_message_id: str,
+        request_hash: str,
+        sender: str,
+        body: str,
+        received_at: datetime,
+        sim_slot: int | None,
+        metadata: dict[str, Any],
+        otp_code_override: str | None = None,
+        source_address: str | None = None,
+        nonce: str | None = None,
+    ) -> tuple[Message, bool]:
+        """Persist a voice-call transcript into the unified message + OTP pipeline.
+
+        Caller must authenticate the device before invoking ASR so invalid
+        credentials never trigger local/cloud speech recognition.
+        """
+        with self.lock:
+            with self.session_factory.begin() as session:
+                self._begin_write_transaction(session)
+                device_model = session.get(DeviceModel, str(device_id))
+                if device_model is None or not device_model.active:
+                    raise InvalidDeviceCredential()
+                expected = DEVICE_CONTRACTS.get(device_model.client_type)
+                if expected is None:
+                    raise ValueError("device does not support ingest")
+                runtime_now = utc_now()
+                payload: dict[str, Any] = {
+                    "schema_version": 1,
+                    "client_message_id": client_message_id,
+                    "sender": sender,
+                    "body": body,
+                    "received_at": received_at,
+                    "source": expected[1],
+                    "sim_slot": sim_slot,
+                    "metadata": metadata,
+                }
+                self._update_device_runtime(
+                    device_model,
+                    payload=payload,
+                    source_address=source_address,
+                    now=runtime_now,
+                )
+                prior = session.scalar(
+                    select(MessageModel).where(
+                        MessageModel.device_id == device_model.id,
+                        MessageModel.client_message_id == client_message_id,
+                    )
+                )
+                if prior:
+                    if prior.request_hash != request_hash:
+                        raise IdempotencyConflict()
+                    return self._message_from_model(prior), True
+                if device_model.auth_kind == "hmac" and nonce:
+                    prior_nonce = session.scalar(
+                        select(DeviceNonceModel.id).where(
+                            DeviceNonceModel.device_id == device_model.id,
+                            DeviceNonceModel.nonce == nonce,
+                        )
+                    )
+                    if prior_nonce is not None:
+                        raise InvalidDeviceCredential()
+                    session.add(DeviceNonceModel(device_id=device_model.id, nonce=nonce))
+
+                message_id = uuid4()
+                sender_body_digest = hashlib.sha256(f"{sender}\n{body}".encode()).hexdigest()
+                sender_value = self.crypto.encrypt_text(sender, f"message:{message_id}:sender:v1")
+                body_value = self.crypto.encrypt_text(body, f"message:{message_id}:body:v1")
+                metadata_value = self.crypto.encrypt_text(
+                    json.dumps(metadata, separators=(",", ":"), sort_keys=True),
+                    f"message:{message_id}:metadata:v1",
+                )
+                self._upsert_observed_sim_profile(
+                    session,
+                    device_id=device_model.id,
+                    sim_slot=sim_slot,
+                    metadata=metadata,
+                )
+                receiving_phone, receiving_identity_status = self._resolve_receiving_identity(
+                    session,
+                    device_id=device_model.id,
+                    message_id=message_id,
+                    payload=payload,
+                )
+                receiving_phone_value: EncryptedValue | None = None
+                receiving_phone_lookup_hash: str | None = None
+                if receiving_phone is not None:
+                    receiving_phone_value = self.crypto.encrypt_text(
+                        receiving_phone,
+                        f"message:{message_id}:receiving-phone:v1",
+                    )
+                    receiving_phone_lookup_hash = self.crypto.lookup_digest(
+                        receiving_phone,
+                        "receiving-phone:v1",
+                    )
+                message_model = MessageModel(
+                    id=str(message_id),
+                    device_id=device_model.id,
+                    client_message_id=client_message_id,
+                    request_hash=request_hash,
+                    received_at=as_utc(received_at),
+                    sender_summary=mask_identifier(sender),
+                    sender_nonce=sender_value.nonce,
+                    sender_ciphertext=sender_value.ciphertext,
+                    sender_key_version=sender_value.key_version,
+                    body_nonce=body_value.nonce,
+                    body_ciphertext=body_value.ciphertext,
+                    body_key_version=body_value.key_version,
+                    metadata_nonce=metadata_value.nonce,
+                    metadata_ciphertext=metadata_value.ciphertext,
+                    metadata_key_version=metadata_value.key_version,
+                    source="voice_call",
+                    sim_slot=sim_slot,
+                    receiving_phone_lookup_hash=receiving_phone_lookup_hash,
+                    receiving_phone_nonce=(
+                        receiving_phone_value.nonce if receiving_phone_value else None
+                    ),
+                    receiving_phone_ciphertext=(
+                        receiving_phone_value.ciphertext if receiving_phone_value else None
+                    ),
+                    receiving_phone_key_version=(
+                        receiving_phone_value.key_version if receiving_phone_value else None
+                    ),
+                    receiving_identity_status=receiving_identity_status,
+                    sender_body_digest=sender_body_digest,
+                )
+                session.add(message_model)
+                session.flush()
+                code = otp_code_override or extract_code(body)
+                if code is not None:
+                    self._add_otp_model(session, message_id, code, code_expiry())
+                self._audit(session, "ingest.voice_accepted", message_id)
+            return self._message_from_model(message_model), False
+
+    def authenticate_ingest_device_public(
+        self,
+        *,
+        raw_body: bytes,
+        authorization: str | None,
+        device_id: str | None,
+        timestamp: str | None,
+        nonce: str | None,
+        signature: str | None,
+    ) -> DeviceModel:
+        """Authenticate an ingest device (HMAC or Bearer) without mutating tables."""
+        with self.session_factory() as session:
+            return self._authenticate_ingest_device(
+                session,
+                raw_body=raw_body,
+                authorization=authorization,
+                device_id=device_id,
+                timestamp=timestamp,
+                nonce=nonce,
+                signature=signature,
+            )
+
+    def find_message_by_client_id(
+        self,
+        device_id: UUID | str,
+        client_message_id: str,
+    ) -> tuple[Message, str] | None:
+        with self.session_factory() as session:
+            prior = session.scalar(
+                select(MessageModel).where(
+                    MessageModel.device_id == str(device_id),
+                    MessageModel.client_message_id == client_message_id,
+                )
+            )
+            if prior is None:
+                return None
+            return self._message_from_model(prior), prior.request_hash
+
     def _authenticate_ingest_device(
         self,
         session: Session,
@@ -1675,6 +1855,7 @@ class RelayStore:
         identity_status: str | None = None,
         otp_status: str | None = None,
         read: bool | None = None,
+        source: str | None = None,
         created_after: datetime | None = None,
         after_id: UUID | None = None,
         limit: int = 100,
@@ -1711,6 +1892,8 @@ class RelayStore:
                 )
             if device_id is not None:
                 statement = statement.where(MessageModel.device_id == str(device_id))
+            if source is not None and source.strip():
+                statement = statement.where(MessageModel.source == source.strip())
             if sim_slot is not None:
                 # iPhone Shortcuts do not provide a SIM slot. When a phone
                 # profile is bound, match its lookup hash as a fallback.
@@ -1750,25 +1933,93 @@ class RelayStore:
                         select(OtpModel.message_id).where(OtpModel.status == otp_status)
                     )
                 )
-            models = session.scalars(statement).all()
-            otp_by_message = {
-                otp.message_id: otp.status
-                for otp in session.scalars(
-                    select(OtpModel).where(
-                        OtpModel.message_id.in_([model.id for model in models])
-                    )
-                ).all()
-            } if models else {}
-            messages: list[Message] = []
-            for model in models:
-                message = self._message_from_model(model)
-                message.otp_status = otp_by_message.get(model.id)
-                if sender is not None and message.sender != sender:
-                    continue
-                if keyword is not None and keyword.casefold() not in (message.body or "").casefold():
-                    continue
-                messages.append(message)
-            return messages[offset : offset + limit]
+            python_filtered = sender is not None or keyword is not None
+            if not python_filtered:
+                models = session.scalars(statement.offset(offset).limit(limit)).all()
+                otp_by_message = (
+                    {
+                        otp.message_id: otp.status
+                        for otp in session.scalars(
+                            select(OtpModel).where(
+                                OtpModel.message_id.in_([model.id for model in models])
+                            )
+                        ).all()
+                    }
+                    if models
+                    else {}
+                )
+                messages = []
+                for model in models:
+                    message = self._message_from_model(model)
+                    message.otp_status = otp_by_message.get(model.id)
+                    messages.append(message)
+                return messages
+
+            # Body/sender are AES-GCM encrypted and cannot be filtered by SQL LIKE.
+            # Stream ordered keyset batches and stop as soon as this page is full
+            # instead of loading and decrypting every historical message first.
+            target_count = offset + limit
+            batch_size = 256
+            ascending = created_after is not None
+            last_created: datetime | None = None
+            last_id: str | None = None
+            matched: list[Message] = []
+            keyword_folded = keyword.casefold() if keyword is not None else None
+
+            while len(matched) < target_count:
+                page_statement = statement
+                if last_created is not None and last_id is not None:
+                    if ascending:
+                        page_statement = page_statement.where(
+                            or_(
+                                MessageModel.created_at > last_created,
+                                and_(
+                                    MessageModel.created_at == last_created,
+                                    MessageModel.id > last_id,
+                                ),
+                            )
+                        )
+                    else:
+                        page_statement = page_statement.where(
+                            or_(
+                                MessageModel.created_at < last_created,
+                                and_(
+                                    MessageModel.created_at == last_created,
+                                    MessageModel.id < last_id,
+                                ),
+                            )
+                        )
+                rows = session.scalars(page_statement.limit(batch_size)).all()
+                if not rows:
+                    break
+                for model in rows:
+                    last_created = model.created_at
+                    last_id = model.id
+                    message = self._message_from_model(model)
+                    if sender is not None and message.sender != sender:
+                        continue
+                    if keyword_folded is not None and keyword_folded not in (
+                        message.body or ""
+                    ).casefold():
+                        continue
+                    matched.append(message)
+                    if len(matched) >= target_count:
+                        break
+                if len(rows) < batch_size:
+                    break
+
+            page_messages = matched[offset:target_count]
+            if page_messages:
+                otp_by_message = dict(
+                    session.execute(
+                        select(OtpModel.message_id, OtpModel.status).where(
+                            OtpModel.message_id.in_([m.id for m in page_messages])
+                        )
+                    ).all()
+                )
+                for message in page_messages:
+                    message.otp_status = otp_by_message.get(str(message.id))
+            return page_messages
 
     def get_message(self, message_id: UUID) -> Message | None:
         self.cleanup_otps()
@@ -2432,6 +2683,30 @@ class RelayStore:
                 ).all()
                 return [self._device_command_from_model(m) for m in models]
 
+    def delete_device_command(self, device_id: UUID | str, command_id: UUID | str) -> bool:
+        with self.lock:
+            with self.session_factory.begin() as session:
+                if session.get(DeviceModel, str(device_id)) is None:
+                    raise KeyError("device_not_found")
+                model = session.get(DeviceCommandModel, str(command_id))
+                if model is None or model.device_id != str(device_id):
+                    return False
+                session.delete(model)
+                return True
+
+    def clear_device_commands(self, device_id: UUID | str) -> int:
+        with self.lock:
+            with self.session_factory.begin() as session:
+                if session.get(DeviceModel, str(device_id)) is None:
+                    raise KeyError("device_not_found")
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        delete(DeviceCommandModel).where(DeviceCommandModel.device_id == str(device_id))
+                    ),
+                )
+                return int(result.rowcount or 0)
+
     def _expire_device_commands(
         self, session: Session, now: datetime, *, device_id: str | None = None
     ) -> None:
@@ -2494,6 +2769,354 @@ class RelayStore:
             "sent_at": model.sent_at,
             "completed_at": model.completed_at,
         }
+
+    def _default_voice_asr_config(self) -> VoiceAsrConfig:
+        default_dir = f"{settings.voice_asr_model_dir.rstrip('/')}/sensevoice-small-int8"
+        return VoiceAsrConfig(
+            enabled=True,
+            primary_engine="local",
+            fallback_engine="none",
+            local_model_dir=default_dir,
+            cloud_api_url=None,
+            cloud_model="FunAudioLLM/SenseVoiceSmall",
+            cloud_api_key=None,
+            language="zh",
+            fallback_on_low_confidence=True,
+        )
+
+    def get_voice_asr_config(self) -> VoiceAsrConfig:
+        with self.session_factory() as session:
+            model = session.get(VoiceAsrSettingsModel, "default")
+            if model is None:
+                return self._default_voice_asr_config()
+            cloud_key: str | None = None
+            if model.cloud_api_key_nonce and model.cloud_api_key_ciphertext:
+                try:
+                    cloud_key = self.crypto.decrypt_text(
+                        EncryptedValue(
+                            model.cloud_api_key_nonce,
+                            model.cloud_api_key_ciphertext,
+                            model.cloud_api_key_version or 1,
+                        ),
+                        "voice-asr:default:cloud-api-key:v1",
+                    )
+                except InvalidTag:
+                    cloud_key = None
+            return VoiceAsrConfig(
+                enabled=bool(model.enabled),
+                primary_engine=model.primary_engine,
+                fallback_engine=model.fallback_engine,
+                local_model_dir=model.local_model_dir,
+                cloud_api_url=model.cloud_api_url,
+                cloud_model=model.cloud_model,
+                cloud_api_key=cloud_key,
+                language=model.language,
+                fallback_on_low_confidence=bool(model.fallback_on_low_confidence),
+            )
+
+    def get_voice_asr_settings_view(self) -> dict[str, Any]:
+        cfg = self.get_voice_asr_config()
+        with self.session_factory() as session:
+            model = session.get(VoiceAsrSettingsModel, "default")
+            updated_at = model.updated_at.isoformat() if model and model.updated_at else None
+        return {
+            "enabled": cfg.enabled,
+            "primary_engine": cfg.primary_engine,
+            "fallback_engine": cfg.fallback_engine,
+            "local_model_dir": cfg.local_model_dir,
+            "cloud_api_url": cfg.cloud_api_url or "",
+            "cloud_model": cfg.cloud_model,
+            "cloud_api_key_configured": bool(cfg.cloud_api_key),
+            "language": cfg.language,
+            "fallback_on_low_confidence": cfg.fallback_on_low_confidence,
+            "local_runtime": probe_local_asr_runtime(cfg.local_model_dir),
+            "updated_at": updated_at,
+        }
+
+    def update_voice_asr_settings(self, data: dict[str, Any]) -> dict[str, Any]:
+        primary_engine = str(data.get("primary_engine", "local")).strip().lower()
+        fallback_engine = str(data.get("fallback_engine", "none")).strip().lower()
+        if primary_engine not in {"local", "cloud"}:
+            raise ValueError("primary_engine must be 'local' or 'cloud'")
+        if fallback_engine not in VOICE_ASR_ENGINES:
+            raise ValueError("fallback_engine must be 'local', 'cloud', or 'none'")
+        if fallback_engine == primary_engine:
+            fallback_engine = "none"
+
+        local_model_dir = str(data.get("local_model_dir") or "").strip()
+        if not local_model_dir:
+            local_model_dir = f"{settings.voice_asr_model_dir.rstrip('/')}/sensevoice-small-int8"
+        if len(local_model_dir) > 512:
+            raise ValueError("local_model_dir is too long")
+
+        cloud_api_url_raw = str(data.get("cloud_api_url") or "").strip()
+        cloud_api_url: str | None = cloud_api_url_raw or None
+        if cloud_api_url is not None:
+            if not (cloud_api_url.startswith("http://") or cloud_api_url.startswith("https://")):
+                raise ValueError("cloud_api_url must start with http:// or https://")
+            if len(cloud_api_url) > 512:
+                raise ValueError("cloud_api_url is too long")
+
+        cloud_model = str(data.get("cloud_model") or "FunAudioLLM/SenseVoiceSmall").strip()
+        if not cloud_model or len(cloud_model) > 160:
+            raise ValueError("cloud_model must contain 1 to 160 characters")
+
+        language = str(data.get("language") or "zh").strip().lower()
+        if not language or len(language) > 16:
+            raise ValueError("language must contain 1 to 16 characters")
+
+        enabled = bool(data.get("enabled", True))
+        fallback_on_low_confidence = bool(data.get("fallback_on_low_confidence", True))
+        clear_cloud_api_key = bool(data.get("clear_cloud_api_key", False))
+        cloud_api_key_input = data.get("cloud_api_key")
+        now = utc_now()
+
+        with self.lock:
+            with self.session_factory.begin() as session:
+                model = session.get(VoiceAsrSettingsModel, "default")
+                if model is None:
+                    model = VoiceAsrSettingsModel(id="default", updated_at=now)
+                    session.add(model)
+                model.enabled = enabled
+                model.primary_engine = primary_engine
+                model.fallback_engine = fallback_engine
+                model.local_model_dir = local_model_dir
+                model.cloud_api_url = cloud_api_url
+                model.cloud_model = cloud_model
+                model.language = language
+                model.fallback_on_low_confidence = fallback_on_low_confidence
+                model.updated_at = now
+                if clear_cloud_api_key:
+                    model.cloud_api_key_nonce = None
+                    model.cloud_api_key_ciphertext = None
+                    model.cloud_api_key_version = None
+                elif isinstance(cloud_api_key_input, str) and cloud_api_key_input.strip():
+                    enc = self.crypto.encrypt_text(
+                        cloud_api_key_input.strip(),
+                        "voice-asr:default:cloud-api-key:v1",
+                    )
+                    model.cloud_api_key_nonce = enc.nonce
+                    model.cloud_api_key_ciphertext = enc.ciphertext
+                    model.cloud_api_key_version = enc.key_version
+                self._audit(session, "voice_asr.settings_updated", None, {"primary": primary_engine, "fallback": fallback_engine})
+        return self.get_voice_asr_settings_view()
+
+    def _serialize_voice_policy(
+        self,
+        device_id: str,
+        model: DeviceVoicePolicyModel | None,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        current = now or utc_now()
+        if model is None:
+            return {
+                "device_id": device_id,
+                "enabled": False,
+                "mode": "window",
+                "window_expires_at": None,
+                "window_expires_epoch": 0,
+                "window_active": False,
+                "window_remaining_seconds": 0,
+                "should_auto_answer_now": False,
+                "answer_delay_seconds": 2,
+                "max_record_seconds": 30,
+                "auto_hangup": True,
+                "caller_prefixes": ["95", "400", "106", "0"],
+                "allow_unknown_callers": True,
+                "updated_at": None,
+            }
+        expires = as_utc(model.window_expires_at) if model.window_expires_at else None
+        window_active = bool(expires is not None and expires > current)
+        remaining = int(max(0, (expires - current).total_seconds())) if window_active and expires else 0
+        expires_epoch = int(expires.timestamp()) if expires else 0
+        should_answer = bool(
+            model.enabled
+            and (
+                model.mode == "always"
+                or (model.mode in {"window", "hybrid"} and window_active)
+                or model.mode == "hybrid"
+            )
+        )
+        prefixes = [str(p) for p in (model.caller_prefixes or []) if str(p).strip()]
+        return {
+            "device_id": device_id,
+            "enabled": bool(model.enabled),
+            "mode": model.mode,
+            "window_expires_at": expires.isoformat() if expires else None,
+            "window_expires_epoch": expires_epoch,
+            "window_active": window_active,
+            "window_remaining_seconds": remaining,
+            "should_auto_answer_now": should_answer,
+            "answer_delay_seconds": int(model.answer_delay_seconds),
+            "max_record_seconds": int(model.max_record_seconds),
+            "auto_hangup": bool(model.auto_hangup),
+            "caller_prefixes": prefixes,
+            "allow_unknown_callers": bool(model.allow_unknown_callers),
+            "updated_at": as_utc(model.updated_at).isoformat() if model.updated_at else None,
+        }
+
+    def get_device_voice_policy(self, device_id: UUID | str) -> dict[str, Any]:
+        with self.session_factory() as session:
+            device = session.get(DeviceModel, str(device_id))
+            if device is None:
+                raise KeyError("device_not_found")
+            policy = session.get(DeviceVoicePolicyModel, str(device_id))
+            return self._serialize_voice_policy(str(device_id), policy)
+
+    def upsert_device_voice_policy(
+        self,
+        device_id: UUID | str,
+        data: dict[str, Any],
+    ) -> dict[str, Any]:
+        mode = str(data.get("mode", "window")).strip().lower()
+        if mode not in VOICE_POLICY_MODES:
+            raise ValueError("mode must be one of off, window, always, hybrid")
+        enabled = bool(data.get("enabled", mode != "off"))
+        if mode == "off":
+            enabled = False
+
+        answer_delay = int(data.get("answer_delay_seconds", 2))
+        if not 0 <= answer_delay <= 15:
+            raise ValueError("answer_delay_seconds must be between 0 and 15")
+
+        max_record = int(data.get("max_record_seconds", 30))
+        if not 10 <= max_record <= 90:
+            raise ValueError("max_record_seconds must be between 10 and 90")
+
+        auto_hangup = bool(data.get("auto_hangup", True))
+        allow_unknown = bool(data.get("allow_unknown_callers", True))
+
+        raw_prefixes = data.get("caller_prefixes")
+        if raw_prefixes is None:
+            prefixes = ["95", "400", "106", "0"]
+        elif isinstance(raw_prefixes, list):
+            prefixes = []
+            for item in raw_prefixes:
+                cleaned = re.sub(r"[^0-9+]", "", str(item).strip())
+                if cleaned and cleaned not in prefixes:
+                    prefixes.append(cleaned[:16])
+            if len(prefixes) > 30:
+                raise ValueError("caller_prefixes cannot exceed 30 entries")
+        else:
+            raise ValueError("caller_prefixes must be a list of strings")
+
+        now = utc_now()
+        with self.lock:
+            with self.session_factory.begin() as session:
+                device = session.get(DeviceModel, str(device_id))
+                if device is None:
+                    raise KeyError("device_not_found")
+                policy = session.get(DeviceVoicePolicyModel, str(device_id))
+                if policy is None:
+                    policy = DeviceVoicePolicyModel(device_id=str(device_id), updated_at=now)
+                    session.add(policy)
+                policy.enabled = enabled
+                policy.mode = mode
+                policy.answer_delay_seconds = answer_delay
+                policy.max_record_seconds = max_record
+                policy.auto_hangup = auto_hangup
+                policy.caller_prefixes = prefixes
+                policy.allow_unknown_callers = allow_unknown
+                policy.updated_at = now
+                if data.get("clear_window"):
+                    policy.window_expires_at = None
+                self._audit(
+                    session,
+                    "voice_policy.updated",
+                    UUID(str(device_id)),
+                    {"enabled": enabled, "mode": mode},
+                )
+                return self._serialize_voice_policy(str(device_id), policy, now=now)
+
+    def open_device_voice_window(
+        self,
+        device_id: UUID | str,
+        *,
+        ttl_seconds: int = 180,
+    ) -> dict[str, Any]:
+        if not 15 <= ttl_seconds <= 900:
+            raise ValueError("ttl_seconds must be between 15 and 900")
+        now = utc_now()
+        expires_at = now + timedelta(seconds=ttl_seconds)
+        with self.lock:
+            with self.session_factory.begin() as session:
+                device = session.get(DeviceModel, str(device_id))
+                if device is None:
+                    raise KeyError("device_not_found")
+                if not device.active:
+                    raise ValueError("device_not_active")
+                policy = session.get(DeviceVoicePolicyModel, str(device_id))
+                if policy is None:
+                    policy = DeviceVoicePolicyModel(
+                        device_id=str(device_id),
+                        enabled=True,
+                        mode="window",
+                        answer_delay_seconds=2,
+                        max_record_seconds=30,
+                        auto_hangup=True,
+                        caller_prefixes=["95", "400", "106", "0"],
+                        allow_unknown_callers=True,
+                        updated_at=now,
+                    )
+                    session.add(policy)
+                elif not policy.enabled:
+                    policy.enabled = True
+                    if policy.mode == "off":
+                        policy.mode = "window"
+                policy.window_expires_at = expires_at
+                policy.updated_at = now
+                self._audit(
+                    session,
+                    "voice_policy.window_opened",
+                    UUID(str(device_id)),
+                    {"ttl_seconds": ttl_seconds},
+                )
+                return self._serialize_voice_policy(str(device_id), policy, now=now)
+
+    def open_voice_window_by_phone(
+        self,
+        *,
+        phone_number: str | None = None,
+        device_id: UUID | str | None = None,
+        ttl_seconds: int = 180,
+    ) -> list[dict[str, Any]]:
+        """Open voice auto-answer window for a target device or all devices owning a phone."""
+        if device_id is not None:
+            return [self.open_device_voice_window(device_id, ttl_seconds=ttl_seconds)]
+        if not phone_number or not phone_number.strip():
+            raise ValueError("phone_number or device_id is required")
+        normalized = normalize_phone_number(phone_number)
+        target_device_ids: list[str] = []
+        with self.session_factory() as session:
+            profiles = session.scalars(select(DeviceSimProfileModel)).all()
+            for profile in profiles:
+                if not profile.phone_number_nonce or not profile.phone_number_ciphertext:
+                    continue
+                try:
+                    decrypted = self.crypto.decrypt_text(
+                        EncryptedValue(
+                            profile.phone_number_nonce,
+                            profile.phone_number_ciphertext,
+                            profile.phone_number_key_version or 1,
+                        ),
+                        f"device-sim-profile:{profile.device_id}:{profile.slot_index}:phone:v1",
+                    )
+                except InvalidTag:
+                    continue
+                if normalize_phone_number(decrypted) == normalized and profile.device_id not in target_device_ids:
+                    target_device_ids.append(profile.device_id)
+        if not target_device_ids:
+            raise KeyError("device_not_found")
+        results: list[dict[str, Any]] = []
+        for target_id in target_device_ids:
+            try:
+                results.append(self.open_device_voice_window(target_id, ttl_seconds=ttl_seconds))
+            except ValueError:
+                continue
+        if not results:
+            raise ValueError("device_not_active")
+        return results
 
 
 _FORWARDING_LOG_PRUNE_AT = 0.0

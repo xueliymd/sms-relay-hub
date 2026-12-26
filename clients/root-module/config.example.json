@@ -16,6 +16,7 @@
   "initial_sync_mode": "new_only",
   "poll_interval_seconds": 3,
   "watcher_idle_seconds": 1,
+  "command_poll_interval_seconds": 20,
   "max_backoff_seconds": 300,
   "sms_database_path": "",
   "allow_query_battery": false,

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -207,7 +206,10 @@ func uploadWebSocket(parent context.Context, config rootConfig, envelope transpo
 	}
 	ctx, cancel := context.WithTimeout(parent, transportUploadTimeout)
 	defer cancel()
-	connection, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{CompressionMode: websocket.CompressionDisabled})
+	connection, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
+		CompressionMode: websocket.CompressionDisabled,
+		HTTPClient:      newAndroidHTTPClient(transportUploadTimeout),
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -266,7 +268,7 @@ func uploadMQTT(parent context.Context, config rootConfig, envelope transportEnv
 		options.SetPassword(config.MQTTPassword)
 	}
 	if secure && (parsed.Scheme == "mqtts" || parsed.Scheme == "wss") {
-		options.SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, ServerName: parsed.Hostname()})
+		options.SetTLSConfig(newAndroidTLSConfig(parsed.Hostname()))
 	}
 	client := mqtt.NewClient(options)
 	ctx, cancel := context.WithTimeout(parent, transportUploadTimeout)

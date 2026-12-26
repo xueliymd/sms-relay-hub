@@ -252,6 +252,58 @@ export function listDeviceCommands(
   );
 }
 
+export function deleteDeviceCommand(
+  token: string,
+  deviceId: string,
+  commandId: string,
+): Promise<{ deleted: boolean; command_id: string }> {
+  return adminRequest(
+    `/api/v1/admin/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`,
+    token,
+    { method: "DELETE" },
+  );
+}
+
+export function clearDeviceCommands(
+  token: string,
+  deviceId: string,
+): Promise<{ deleted_count: number }> {
+  return adminRequest(
+    `/api/v1/admin/devices/${encodeURIComponent(deviceId)}/commands`,
+    token,
+    { method: "DELETE" },
+  );
+}
+
+export function listVoiceMessages(
+  token: string,
+  limit = 30,
+  deviceId?: string,
+): Promise<AdminMessage[]> {
+  const params = new URLSearchParams({
+    source: "voice_call",
+    limit: String(limit),
+  });
+  if (deviceId && deviceId.trim()) {
+    params.set("device_id", deviceId.trim());
+  }
+  return adminRequest(
+    `/api/v1/admin/messages?${params.toString()}`,
+    token,
+  );
+}
+
+export function deleteVoiceMessage(
+  token: string,
+  messageId: string,
+): Promise<void> {
+  return adminRequest(
+    `/api/v1/admin/messages/${encodeURIComponent(messageId)}`,
+    token,
+    { method: "DELETE" },
+  );
+}
+
 /** 把指令结果渲染为一行摘要文本（未完成/无结果时给出状态说明）。 */
 export function describeCommandResult(command: DeviceCommand): string {
   if (command.status === "completed" && command.result) {
@@ -275,4 +327,132 @@ export function describeCommandResult(command: DeviceCommand): string {
   if (command.status === "expired") return "设备未领取或回传超时，指令已过期";
   if (command.status === "sent") return "设备已领取，等待回传";
   return "等待设备轮询";
+}
+
+export type VoiceAsrLocalRuntime = {
+  sherpa_onnx_installed: boolean;
+  ffmpeg_available: boolean;
+  model_dir: string;
+  model_file: string | null;
+  tokens_present: boolean;
+  ready: boolean;
+};
+
+export type VoiceAsrSettings = {
+  enabled: boolean;
+  primary_engine: "local" | "cloud";
+  fallback_engine: "local" | "cloud" | "none";
+  local_model_dir: string;
+  cloud_api_url: string;
+  cloud_model: string;
+  cloud_api_key_configured: boolean;
+  language: string;
+  fallback_on_low_confidence: boolean;
+  local_runtime: VoiceAsrLocalRuntime;
+  updated_at: string | null;
+};
+
+export type VoiceAsrUpdatePayload = {
+  enabled: boolean;
+  primary_engine: "local" | "cloud";
+  fallback_engine: "local" | "cloud" | "none";
+  local_model_dir: string;
+  cloud_api_url: string;
+  cloud_model: string;
+  cloud_api_key?: string;
+  clear_cloud_api_key?: boolean;
+  language: string;
+  fallback_on_low_confidence: boolean;
+};
+
+export type VoiceAsrTestResult = {
+  transcript: string;
+  normalized_text: string;
+  otp_code: string | null;
+  confidence: "high" | "medium" | "low";
+  engine_used: string | null;
+  repeat_count: number;
+  attempts: {
+    engine: string;
+    ok: boolean;
+    otp_code: string | null;
+    confidence: string;
+    elapsed_ms: number;
+    error: string | null;
+  }[];
+};
+
+export type DeviceVoicePolicy = {
+  device_id: string;
+  enabled: boolean;
+  mode: "off" | "window" | "always" | "hybrid";
+  window_expires_at: string | null;
+  window_active: boolean;
+  window_remaining_seconds: number;
+  should_auto_answer_now: boolean;
+  answer_delay_seconds: number;
+  max_record_seconds: number;
+  auto_hangup: boolean;
+  caller_prefixes: string[];
+  allow_unknown_callers: boolean;
+  updated_at: string | null;
+};
+
+export function getVoiceAsrSettings(token: string): Promise<VoiceAsrSettings> {
+  return adminRequest("/api/v1/admin/voice-asr", token);
+}
+
+export function updateVoiceAsrSettings(
+  token: string,
+  payload: VoiceAsrUpdatePayload,
+): Promise<VoiceAsrSettings> {
+  return adminRequest("/api/v1/admin/voice-asr", token, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function testVoiceAsrAudio(
+  token: string,
+  payload: { audio_base64: string; audio_filename: string; content_type: string },
+): Promise<VoiceAsrTestResult> {
+  return adminRequest("/api/v1/admin/voice-asr/test", token, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getDeviceVoicePolicy(token: string, deviceId: string): Promise<DeviceVoicePolicy> {
+  return adminRequest(`/api/v1/admin/devices/${encodeURIComponent(deviceId)}/voice-policy`, token);
+}
+
+export function updateDeviceVoicePolicy(
+  token: string,
+  deviceId: string,
+  payload: {
+    enabled: boolean;
+    mode: "off" | "window" | "always" | "hybrid";
+    answer_delay_seconds: number;
+    max_record_seconds: number;
+    auto_hangup: boolean;
+    caller_prefixes: string[];
+    allow_unknown_callers: boolean;
+    clear_window?: boolean;
+  },
+): Promise<DeviceVoicePolicy> {
+  return adminRequest(`/api/v1/admin/devices/${encodeURIComponent(deviceId)}/voice-policy`, token, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function openDeviceVoiceWindow(
+  token: string,
+  deviceId: string,
+  ttlSeconds = 180,
+): Promise<DeviceVoicePolicy> {
+  return adminRequest(`/api/v1/admin/devices/${encodeURIComponent(deviceId)}/voice-window`, token, {
+    method: "POST",
+    body: JSON.stringify({ ttl_seconds: ttlSeconds }),
+  });
 }

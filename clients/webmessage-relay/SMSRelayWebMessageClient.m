@@ -14,7 +14,7 @@
 static NSString *const kSMSRelayConfigurationPath = @"/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist";
 static NSString *const kSMSRelayDatabasePath = @"/var/mobile/Library/SMS/sms.db";
 static NSString *const kSMSRelayEndpointPath = @"/api/v1/ingest/webmessage";
-static NSString *const kSMSRelayClientVersion = @"webmessage-relay-0.1.1";
+static NSString *const kSMSRelayClientVersion = @"webmessage-relay-0.2.2";
 static NSUInteger const kSMSRelayMaximumQueueDepth = 32;
 static NSUInteger const kSMSRelayMaximumConfigurationBytes = 16384;
 

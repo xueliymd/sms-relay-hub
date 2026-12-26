@@ -8,6 +8,7 @@ class RelayKeepAliveAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         requestKeepAlive()
+        RelayTileService.requestSync(this)
         // 无障碍服务由系统绑定：进程被杀后系统自动重连本服务，
         // 这里是"自动唤醒"的第一入口——顺手续登记周期看门狗。
         runCatching {
@@ -23,7 +24,11 @@ class RelayKeepAliveAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            requestKeepAlive()
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (!SmsRelayRuntime.serviceActive || now - lastKeepAliveAt >= KEEP_ALIVE_DEBOUNCE_MS) {
+                lastKeepAliveAt = now
+                requestKeepAlive()
+            }
         }
     }
 
@@ -51,5 +56,9 @@ class RelayKeepAliveAccessibilityService : AccessibilityService() {
     private companion object {
         const val KEEP_ALIVE_PREFS = "keep_alive_prefs"
         const val KEY_A11Y_WANTED = "a11y_wanted"
+        const val KEEP_ALIVE_DEBOUNCE_MS = 30_000L
     }
+
+    @Volatile
+    private var lastKeepAliveAt: Long = 0L
 }

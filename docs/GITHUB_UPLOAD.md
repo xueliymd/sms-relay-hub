@@ -1,6 +1,16 @@
 # GitHub 备份、恢复与发布
 
-## 当前版本：1.1.3（2026-11-18）
+## 当前版本：1.2.6（GitHub 恢复与发布说明）
+
+**当前备份修订标签为 `v1.2.6`，平台运行版本为 `1.2.6`。** 默认分支为 **main**，直接在原仓库 [xueliymd/sms-relay-hub](https://github.com/xueliymd/sms-relay-hub) 的 `main` 历史之上快进更新，不强制推送、不重建仓库。
+
+- 本轮包含：平台 `1.2.6`（后端 + 网页教程与发布目录）、安卓采集端 `1.0.36`（vc 37）、安卓管理端 `1.0.17`（vc 18）、Root 模块 `0.3.21`（vc 33，含多机型 RCS/MAAP 动态只读检测）、iOS WebMessage 伴生插件 `0.2.2` 的预编译产物与完整源码。
+- `v1.2.6` Release 附件包含：`sms-relay-hub-update-1.2.6.zip` 与同名 `.sha256`（完整服务器更新包，约 20MB，不含数据库/密钥/模型权重）、`Relay-SMS-Forwarder-1.0.36.apk`（正式签名采集端）、`sms-relay-root-module-0.3.21.zip`、发布目录清单与核验报告。仓库内 `web/public/assets/releases/` 与 `web/public/assets/downloads/` 也保存了发布目录所引用的公开客户端包，保证从 GitHub 重新克隆后执行 `package-update.ps1` 不会缺包。
+- **从 GitHub 拉取到本地编译更新**：见仓库根目录 [`README.md`](../README.md) 的「从 GitHub 拉取到本地编译更新」章节（覆盖服务器本地源码 `docker compose` 重建与 `apply-update.sh` 更新包两条路线、网页构建、安卓采集端与管理端签名编译+发布目录脚本、Root Go 交叉编译+打包脚本、推送前 CI 自检）。
+- **不在 GitHub 中的私密资料**：`deploy/.env`、数据库与备份、Android/管理端签名私钥与 `release-signing.properties`、手机 `com.smsrelay.webmessage.plist` / `com.smsrelay.ve.plist` 连接配置、OpenSSH 私钥。换机恢复后请从私有备份把这些放回原路径。
+- 下方 `v1.1.3-r1` 的发布记录保留为历史参考，其版本号和链接不适用于 `1.2.6` 恢复。
+
+## 历史备份记录：1.1.3-r1（2026-11-18）
 
 **当前备份修订标签为 v1.1.3-r1，平台运行版本仍是 1.1.3。** 原 v1.1.3 的 Android Actions 因 SDK 参数多行格式失败，未完成编译；该标签保留为历史，不移动、不冒充已通过版本。恢复请使用 main 或 v1.1.3-r1，并查看同一提交上的 android / source-verification 结果。
 

@@ -4,9 +4,11 @@ import io.smsrelay.manager.model.AdminDevice
 import io.smsrelay.manager.model.AdminMessage
 import io.smsrelay.manager.model.AdminSession
 import io.smsrelay.manager.model.DeviceCommand
+import io.smsrelay.manager.model.DeviceVoicePolicyInfo
 import io.smsrelay.manager.model.ReleaseEntry
 import io.smsrelay.manager.model.RuntimeInfo
 import io.smsrelay.manager.model.SimProfile
+import io.smsrelay.manager.model.VoiceAsrSummary
 import io.smsrelay.manager.state.MessageCursor
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -104,6 +106,7 @@ class RelayAdminClient(
         cursor: MessageCursor?,
         limit: Int = 500,
         offset: Int = 0,
+        keyword: String? = null,
     ): List<AdminMessage> {
         val url = baseUrl.http("/api/v1/admin/messages").toHttpUrl().newBuilder()
             .addQueryParameter("limit", limit.toString())
@@ -115,6 +118,7 @@ class RelayAdminClient(
                     addQueryParameter("after_id", cursor.id)
                 }
                 if (offset > 0) addQueryParameter("offset", offset.toString())
+                if (!keyword.isNullOrBlank()) addQueryParameter("keyword", keyword.trim())
             }
             .build()
         val request = Request.Builder().url(url).header(ADMIN_HEADER, token).get().build()
@@ -248,7 +252,7 @@ class RelayAdminClient(
         return executeArray(request).objects().map(RelayJson::deviceCommand)
     }
 
-    /** 下发指令；Android 应用 / Root 模块通过约 60 秒心跳领取并执行，非实时。 */
+    /** 下发指令；Android 应用 / Root 模块通过约 20 秒周期领取并执行，非实时。 */
     fun createDeviceCommand(token: String, deviceId: String, commandType: String): DeviceCommand {
         require(commandType in DEVICE_COMMAND_TYPES) { "不支持的指令类型：$commandType" }
         val body = JSONObject().put("command_type", commandType).toString()
@@ -256,6 +260,78 @@ class RelayAdminClient(
             adminWriteRequest("/api/v1/admin/devices/$deviceId/commands", token, "POST", body),
         )
         return RelayJson.deviceCommand(json)
+    }
+
+    /** 删除单条远程指令记录。 */
+    fun deleteDeviceCommand(token: String, deviceId: String, commandId: String) {
+        executeNoContent(adminWriteRequest("/api/v1/admin/devices/$deviceId/commands/$commandId", token, "DELETE", null))
+    }
+
+    /** 清空设备全部远程指令记录。 */
+    fun clearDeviceCommands(token: String, deviceId: String): Int =
+        executeObject(adminWriteRequest("/api/v1/admin/devices/$deviceId/commands", token, "DELETE", null))
+            .optInt("deleted_count", 0)
+
+    // ---------- 语音验证码识别与接听策略 ----------
+
+    fun voiceAsrSettings(token: String): VoiceAsrSummary {
+        val json = executeObject(adminRequest("/api/v1/admin/voice-asr", token))
+        val rt = json.optJSONObject("local_runtime")
+        return VoiceAsrSummary(
+            enabled = json.optBoolean("enabled", true),
+            primaryEngine = json.optString("primary_engine", "local"),
+            fallbackEngine = json.optString("fallback_engine", "none"),
+            sherpaInstalled = rt?.optBoolean("sherpa_onnx_installed", false) ?: false,
+            ffmpegAvailable = rt?.optBoolean("ffmpeg_available", false) ?: false,
+            modelFile = rt?.nullableString("model_file"),
+            localReady = rt?.optBoolean("ready", false) ?: false,
+        )
+    }
+
+    fun deviceVoicePolicy(token: String, deviceId: String): DeviceVoicePolicyInfo =
+        RelayJson.voicePolicy(executeObject(adminRequest("/api/v1/admin/devices/$deviceId/voice-policy", token)))
+
+    fun openDeviceVoiceWindow(token: String, deviceId: String, ttlSeconds: Int = 180): DeviceVoicePolicyInfo {
+        val body = JSONObject().put("ttl_seconds", ttlSeconds).toString()
+        return RelayJson.voicePolicy(
+            executeObject(adminWriteRequest("/api/v1/admin/devices/$deviceId/voice-window", token, "POST", body)),
+        )
+    }
+
+    fun updateDeviceVoicePolicy(
+        token: String,
+        deviceId: String,
+        enabled: Boolean,
+        mode: String,
+        answerDelaySeconds: Int = 2,
+        maxRecordSeconds: Int = 30,
+        autoHangup: Boolean = true,
+        callerPrefixes: List<String> = listOf("95", "400", "106", "0"),
+        allowUnknownCallers: Boolean = true,
+    ): DeviceVoicePolicyInfo {
+        val arr = JSONArray()
+        callerPrefixes.forEach { arr.put(it) }
+        val body = JSONObject()
+            .put("enabled", enabled)
+            .put("mode", mode)
+            .put("answer_delay_seconds", answerDelaySeconds)
+            .put("max_record_seconds", maxRecordSeconds)
+            .put("auto_hangup", autoHangup)
+            .put("caller_prefixes", arr)
+            .put("allow_unknown_callers", allowUnknownCallers)
+            .toString()
+        return RelayJson.voicePolicy(
+            executeObject(adminWriteRequest("/api/v1/admin/devices/$deviceId/voice-policy", token, "PUT", body)),
+        )
+    }
+
+    fun voiceMessages(token: String, limit: Int = 30): List<AdminMessage> {
+        val url = baseUrl.http("/api/v1/admin/messages").toHttpUrl().newBuilder()
+            .addQueryParameter("source", "voice_call")
+            .addQueryParameter("limit", limit.toString())
+            .build()
+        val request = Request.Builder().url(url).header(ADMIN_HEADER, token).get().build()
+        return executeArray(request).objects().map(RelayJson::message)
     }
 
     /** 列出脚本 API 令牌（token 仅在服务端加密可解密时返回明文，否则为 null）。 */
@@ -327,6 +403,7 @@ class RelayAdminClient(
             "android_app" to "hmac",
             "root_module" to "hmac",
             "ios_shortcut" to "bearer",
+            "ios_webmessage" to "bearer",
             "ve_tweak" to "hmac",
             "air724_mqtt" to "hmac",
             "air724" to "script_api",
@@ -383,6 +460,29 @@ internal object RelayJson {
         )
     }
 
+    fun voicePolicy(json: JSONObject): DeviceVoicePolicyInfo {
+        val prefixes = mutableListOf<String>()
+        val arr = json.optJSONArray("caller_prefixes")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val v = arr.optString(i).trim()
+                if (v.isNotEmpty()) prefixes.add(v)
+            }
+        }
+        return DeviceVoicePolicyInfo(
+            deviceId = json.optString("device_id"),
+            enabled = json.optBoolean("enabled", false),
+            mode = json.optString("mode", "window"),
+            windowActive = json.optBoolean("window_active", false),
+            windowRemainingSeconds = json.optInt("window_remaining_seconds", 0),
+            answerDelaySeconds = json.optInt("answer_delay_seconds", 2),
+            maxRecordSeconds = json.optInt("max_record_seconds", 30),
+            autoHangup = json.optBoolean("auto_hangup", true),
+            callerPrefixes = prefixes,
+            allowUnknownCallers = json.optBoolean("allow_unknown_callers", true),
+        )
+    }
+
     /**
      * 把设备回传结果压成一行可读摘要。
      * 字段名与采集端 DeviceCommandExecutor 的三种回传结构一一对应：
@@ -405,7 +505,11 @@ internal object RelayJson {
                 }
                 "电量 $percent% · $charging"
             }
-            result.has("messages") -> "读取到最近短信 " + result.optInt("count") + " 条"
+            result.has("messages") -> {
+                val messagesArray = result.optJSONArray("messages")
+                val count = if (result.has("count")) result.optInt("count") else messagesArray?.length() ?: 0
+                "读取到最近短信 $count 条（明细见下方）"
+            }
             result.has("queued") -> "已触发上报，本地队列剩余 " + result.optInt("queued") + " 条"
             else -> result.toString()
         }

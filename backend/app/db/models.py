@@ -243,3 +243,50 @@ class DeviceCommandModel(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class VoiceAsrSettingsModel(Base):
+    __tablename__ = "voice_asr_settings"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    primary_engine: Mapped[str] = mapped_column(String(16), nullable=False, default="local")
+    fallback_engine: Mapped[str] = mapped_column(String(16), nullable=False, default="none")
+    local_model_dir: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="/data/voice-models/sensevoice-small-int8"
+    )
+    cloud_api_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    cloud_model: Mapped[str] = mapped_column(
+        String(160), nullable=False, default="FunAudioLLM/SenseVoiceSmall"
+    )
+    cloud_api_key_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    cloud_api_key_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    cloud_api_key_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    language: Mapped[str] = mapped_column(String(16), nullable=False, default="zh")
+    fallback_on_low_confidence: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class DeviceVoicePolicyModel(Base):
+    __tablename__ = "device_voice_policies"
+
+    device_id: Mapped[str] = mapped_column(
+        ForeignKey("devices.id", ondelete="CASCADE"), primary_key=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="window")
+    window_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    answer_delay_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    max_record_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    auto_hangup: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    caller_prefixes: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    allow_unknown_callers: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )

@@ -91,7 +91,8 @@ Require-Match $manifestPath 'android\.permission\.READ_PHONE_STATE' "optional ph
 Require-Match $manifestPath 'android\.permission\.READ_PHONE_NUMBERS' "optional phone-number declaration"
 Require-Match $activityPath 'OPTIONAL_PHONE_METADATA_REQUEST' "separate optional permission request"
 Require-Match $activityPath 'optionalPermissionStatus' "separate optional permission status"
-Require-Match $activityPath 'Manifest\.permission\.RECEIVE_SMS\),\s*RECEIVE_SMS_REQUEST' "isolated required permission request"
+Require-Match $activityPath 'requestMissingPermissions\(smsPermissions\(\),\s*RECEIVE_SMS_REQUEST\)' "SMS permissions requested through RECEIVE_SMS_REQUEST"
+Require-Match $activityPath 'Manifest\.permission\.RECEIVE_SMS' "RECEIVE_SMS declared and requested"
 
 Require-Match $readmePath 'MSISDN' "MSISDN availability caveat"
 Require-Match $readmePath 'manual' "manual SIM profile mapping fallback"

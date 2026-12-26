@@ -18,18 +18,24 @@ function Reject-Match([string]$path, [string]$pattern, [string]$name) {
     if ($content -match $pattern) { throw "Invalid fast-path contract: $name" }
 }
 
-Require-Match $receiverPath 'ImmediateUploadPayloadStore\.offer\(payload, broadcastReceivedElapsedNanos\)' 'offer captured payload with broadcast timing'
+Require-Match $receiverPath 'ImmediateUploadPayloadStore\.offer\(\s*payload,\s*broadcastReceivedElapsedNanos,\s*persistFuture\s*\)' 'offer captured payload with broadcast timing and persist future'
 Require-Match $receiverPath 'val broadcastReceivedAtMillis = System\.currentTimeMillis\(\)' 'capture wall-clock time at broadcast entry'
 Require-Match $receiverPath 'val broadcastReceivedElapsedNanos = SystemClock\.elapsedRealtimeNanos\(\)' 'capture monotonic time at broadcast entry'
 Require-Match $receiverPath 'receivedAtMillis = broadcastReceivedAtMillis' 'platform received_at uses broadcast entry time'
-Require-Match $receiverPath 'SmsRelayUploadRunner\.triggerImmediate\(context\)' 'receiver starts the direct upload thread'
+Require-Match $receiverPath 'SmsRelayUploadRunner\.triggerImmediate\(appContext\)' 'receiver starts the direct upload thread'
+Require-Match $receiverPath 'SmsCrossChannelDeduplicator\.checkAndMark\(appContext,\s*sender,\s*body,\s*broadcastReceivedAtMillis\)' 'receiver cross-channel dedup before upload'
+Require-Match $receiverPath 'pendingResult\.finish\(\)' 'goAsync broadcast result always finished'
 Reject-Match $receiverPath 'BackgroundRuntime\.ensureKeepAlive\(context\)' 'receiver must not restart the dataSync foreground service for every SMS'
 Reject-Match $receiverPath 'BackgroundRuntime\.requestImmediateUpload\(context\)' 'receiver must not wait for a service upload action'
-$receiverContent = Get-Content -Raw $receiverPath
-$queuedStatusIndex = $receiverContent.IndexOf('SmsRelayStatusStore(context).record(')
-$triggerIndex = $receiverContent.IndexOf('SmsRelayUploadRunner.triggerImmediate(context)')
+$receiverContent = Get-Content -Raw -Encoding UTF8 $receiverPath
+$queuedStatusIndex = $receiverContent.IndexOf('SmsRelayStatusStore(appContext).record(')
+$triggerIndex = $receiverContent.IndexOf('SmsRelayUploadRunner.triggerImmediate(appContext)')
 if ($queuedStatusIndex -lt 0 -or $triggerIndex -lt 0 -or $queuedStatusIndex -gt $triggerIndex) {
     throw 'Invalid fast-path contract: queued status must be recorded before upload starts'
+}
+$dedupIndex = $receiverContent.IndexOf('SmsCrossChannelDeduplicator.checkAndMark(')
+if ($dedupIndex -lt 0 -or $dedupIndex -gt $triggerIndex) {
+    throw 'Invalid fast-path contract: cross-channel dedup check must run before upload starts'
 }
 Require-Match $runnerPath 'fun runImmediate' 'runner exposes an in-memory fast path'
 Require-Match $runnerPath 'ImmediateUploadPayloadStore\.poll\(\)' 'fast path reads the captured payload before queue fallback'

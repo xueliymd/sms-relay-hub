@@ -98,12 +98,25 @@ class OtpWebSocketBroker:
         async with self._lock:
             return len(self._connections)
 
-    async def publish(self, event: dict[str, Any]) -> bool:
-        # The ingress request can be cancelled after its SMS is committed. Keep
-        # the bounded delivery alive so its reservation is always settled.
+    def schedule(self, event: dict[str, Any]) -> asyncio.Task[bool]:
+        """Start a tracked delivery without waiting for it to finish.
+
+        Raises RuntimeError before creating a coroutine when no event loop is
+        running so callers never leak an unawaited coroutine.
+        """
+        asyncio.get_running_loop()
+        return self._start_delivery(event)
+
+    def _start_delivery(self, event: dict[str, Any]) -> asyncio.Task[bool]:
         task = asyncio.create_task(self._publish_one(event))
         self._deliveries.add(task)
         task.add_done_callback(self._delivery_done)
+        return task
+
+    async def publish(self, event: dict[str, Any]) -> bool:
+        # The ingress request can be cancelled after its SMS is committed. Keep
+        # the bounded delivery alive so its reservation is always settled.
+        task = self._start_delivery(event)
         return await asyncio.shield(task)
 
     def _delivery_done(self, task: asyncio.Task[bool]) -> None:

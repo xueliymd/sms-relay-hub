@@ -10,6 +10,7 @@ import {
   LogOut,
   Mail,
   MailOpen,
+  PhoneCall,
   Plus,
   Pencil,
   RefreshCw,
@@ -29,6 +30,7 @@ import { DeviceCommandsPanel } from "./components/DeviceCommandsPanel";
 import { LiveMessagePanel } from "./components/LiveMessagePanel";
 import { ReleaseHistoryPanel } from "./components/ReleaseHistoryPanel";
 import { RuntimePanel } from "./components/RuntimePanel";
+import { VoiceOtpPanel } from "./components/VoiceOtpPanel";
 import { downloadWebMessageConfiguration, WEBMESSAGE_DEB_PATH } from "./webmessageConfig";
 import { VE_OFFICIAL_DOWNLOADS, VE_OFFICIAL_RELEASE_URL, VE_OFFICIAL_VERSION } from "./veDownloads";
 import "./App.css";
@@ -133,13 +135,14 @@ type MessagePhoneOption = {
   label: string;
 };
 
-type Tab = "overview" | "devices" | "messages" | "codes" | "forwarding" | "commands";
+type Tab = "overview" | "devices" | "messages" | "codes" | "voice" | "forwarding" | "commands";
 
 const tabs: { id: Tab; label: string; icon: typeof Activity }[] = [
   { id: "overview", label: "总览", icon: Activity },
   { id: "devices", label: "设备", icon: Smartphone },
   { id: "messages", label: "消息", icon: Mail },
   { id: "codes", label: "取码记录", icon: KeyRound },
+  { id: "voice", label: "语音识别", icon: PhoneCall },
   { id: "forwarding", label: "转发规则", icon: Send },
   { id: "commands", label: "远程控制", icon: Radio },
 ];
@@ -1394,6 +1397,9 @@ export default function App() {
               </DataTable>
             </section>
           )}
+          {activeTab === "voice" && (
+            <VoiceOtpPanel token={adminToken} devices={devices} />
+          )}
           {activeTab === "forwarding" && (
             <ForwardingPanel token={adminToken} />
           )}
@@ -1837,9 +1843,9 @@ function Air724Tutorial() {
 function AndroidAppTutorial({ latest }: { latest: ReleaseEntry | null }) {
   return (
     <div className="tutorial-content">
-      <p className="tutorial-lead">适用于普通 Android 手机，不需要 Root。应用只转发安装并配置后收到的新短信。</p>
-      <div className="tutorial-warning">后台运行依赖前台服务通知。首次配置后请允许短信权限、后台通知，并在系统设置中把电池策略设为不受限制。</div>
-      <div className="tutorial-warning">接入前必须关闭手机的「5G 消息 / 增强信息」（信息 App → 设置 → 5G 消息）。开启时部分运营商的验证码会走 RCS 通道下发，这类消息不写入系统短信数据库、也不发送短信广播，任何第三方应用都无法转发。</div>
+      <p className="tutorial-lead">适用于普通 Android 手机，不需要 Root（最低 Android 8.0）。只转发安装配置后新收到的短信；1.0.36 起默认走「短信广播极速通道 + 短信库新增监听补漏」双通道（通知兜底保留但默认关闭），自动跨通道去重。</p>
+      <div className="tutorial-warning">后台运行依赖前台服务通知与厂商自启动/电池白名单。首次配置后请在底部「权限与设置」授予短信权限、后台通知权限并关闭电池优化。</div>
+      <div className="tutorial-warning">关于 5G 消息 / RCS：开启运营商 RCS（5G 消息 / 增强信息）、小米「免费网络短信」或「MAAP 行业消息」时，部分验证码会走数据网络下发，不触发短信广播、也常不写入系统短信库。最省事的做法是用第 5 节的「本机检测」关闭 MAAP / 免费网络短信 / 5G 消息等开关，让验证码回归普通 SMS 广播与短信库（1.0.36 起通知兜底默认关闭，平时不用开）。只有确认某台设备是纯 RCS（完全不触发广播也不写短信库）时，才手动开启通知兜底（Android 15 需额外做一次敏感通知 ADB 授权）。</div>
       <section className="tutorial-section" aria-labelledby="android-app-download-title">
         <h3 id="android-app-download-title">1. 下载并安装 Android 应用</h3>
         <ol>
@@ -1847,37 +1853,49 @@ function AndroidAppTutorial({ latest }: { latest: ReleaseEntry | null }) {
             ? <><a className="tutorial-download" href={latest.download_url} download>下载 Relay短信转发 {latest.version_name}.apk</a>。</>
             : <>先在“总览”页的“发布历史”里下载最新的 Android 采集端安装包。</>}</li>
           <li>在手机上安装 APK；系统提示允许安装未知来源时，按提示完成授权。</li>
-          <li>打开应用，填写平台地址、设备 ID 和 HMAC 密钥。</li>
+          <li>打开应用；已经配置过的手机覆盖安装后，服务器地址、设备凭据和转发开关都会保留。旧版升级也可在 App 首页「检查更新」直接下载安装新版。</li>
         </ol>
       </section>
       <section className="tutorial-section" aria-labelledby="android-app-params-title">
-        <h3 id="android-app-params-title">2. 添加设备并填写参数</h3>
+        <h3 id="android-app-params-title">2. 添加设备与扫码自动配置（推荐）</h3>
         <ol>
-          <li>在后台点击“添加设备”，客户端选择“Android 应用”。</li>
-          <li>复制创建后显示一次的设备 UUID 和 HMAC 密钥。</li>
-          <li>应用中的平台地址填写服务器根地址，例如 <code>http://服务器IP:端口</code>；设备 ID 填 UUID；HMAC 密钥填后台生成的密钥。</li>
-          <li>点击“保存配置”。</li>
+          <li>在后台点击「添加设备」，客户端选择「Android 应用」；创建后在设备列表点击「生成扫码配置」（二维码 5 分钟有效、只能使用一次，不含长期 HMAC 明文）。</li>
+          <li>手机 App 首页点「扫描后台二维码自动配置」（允许相机权限），对准后台二维码扫描；若二维码截图已经在手机相册里，点「从相册识别二维码」选图即可自动识别并兑换配置。</li>
+          <li>扫码成功会自动写入平台地址、设备 UUID 与密钥并启动转发。手动填写作为备选：平台地址填服务器根地址（配置域名时建议填 <code>https://你的域名</code>，直连端口则填 <code>http://服务器IP:端口</code>），设备 ID 填 UUID，HMAC 密钥填后台密钥，再点「保存配置」。</li>
         </ol>
       </section>
       <section className="tutorial-section" aria-labelledby="android-app-background-title">
-        <h3 id="android-app-background-title">3. 允许后台运行</h3>
+        <h3 id="android-app-background-title">3. 权限与后台保活（底部「权限与设置」页）</h3>
         <ol>
-          <li>点击“授予短信权限”，允许短信权限。</li>
-          <li>点击“授予后台通知权限”，允许通知栏常驻。</li>
-          <li>在手机系统设置中关闭电池优化，并允许应用自启动、后台活动和“不受限制”的电池策略。</li>
+          <li>点底部「权限与设置」→「短信权限」：包含接收短信（RECEIVE_SMS）与读取短信（READ_SMS，用于远程查询最近短信和短信库监听兜底）；授权返回后按系统真实状态显示。</li>
+          <li>点「SIM 号码权限」授予手机状态/号码权限（可选，用于自动读取卡槽与本机号码；运营商不返回号码时在平台手动绑定即可）。</li>
+          <li>点「电池优化」设为不受限制/不优化，点「省电/自启动设置」在厂商菜单开启自启动与后台活动，点「后台通知权限」允许通知栏常驻。</li>
           <li>建议开启应用内的“无障碍保活”（可选）：配合系统心跳闹钟与周期看门狗，应用被杀后会在几分钟内自动唤醒重启服务；不上锁屏杀后台的场景可以不开。</li>
-          <li>需要时把应用锁定在最近任务中；应用自身会保持前台服务和常驻通知。</li>
+          <li>「后台隐藏」可按需开启（最近任务不显示卡片但后台照常转发）；通知栏快捷开关可添加「Relay短信转发」磁贴，磁贴状态与应用开关实时同步。</li>
         </ol>
         <p className="tutorial-note">小米/Redmi、华为/Honor、OPPO/OnePlus/realme、vivo、Samsung 等品牌的名称略有不同，目标都是开启自启动、后台活动和不限制电池。</p>
       </section>
       <section className="tutorial-section" aria-labelledby="android-app-verify-title">
-        <h3 id="android-app-verify-title">4. 验证转发</h3>
+        <h3 id="android-app-verify-title">4. 验证普通短信转发</h3>
         <ol>
           <li>确认应用页面显示“上报配置：已保存”“后台服务：已启动，通知栏常驻”。</li>
           <li>切到后台后发送一条新的测试短信。</li>
           <li>打开后台“消息”页面，确认收到完整短信内容。</li>
         </ol>
-        <p className="tutorial-note">如果部分短信能转发、某个运营商或某类验证码始终收不到，先确认「5G 消息 / 增强信息」已关闭：RCS 消息不触发短信广播，应用收不到。</p>
+        <p className="tutorial-note">注意：普通短信不一定包含可提取的验证码，不生成「取码记录」是正常的；含验证码的新短信或成功识别出的语音验证码才会进入取码池。</p>
+      </section>
+      <section className="tutorial-section" aria-labelledby="android-app-rcs-title">
+        <h3 id="android-app-rcs-title">5. 5G 消息 / RCS 与特定验证码收不到怎么排查（多机型）</h3>
+        <ol>
+          <li><strong>先看 App 自动检测结果：</strong>进入底部「权限与设置 → 5G 消息 / RCS 与验证码保护」，「本机 5G 消息 / 验证码保护检测」会直接读取本机真实系统开关键。显示“注意：…”时，点这一行会直达本机默认短信 App 的设置页（已限定包名，不会跳到日历/主题等无关应用）。</li>
+          <li><strong>小米 / 红米重点查 MAAP：</strong>「5G 消息」主开关关了不代表全部关闭。若检测到 <code>MAAP 行业 5G 消息</code>（<code>pref_rcs_maap_enable</code>）仍开启，1069/商户/平台验证码仍可能走行业消息通道不进短信库；在短信设置里把「MAAP / 行业消息」「免费网络短信」及「验证码安全保护」按需关闭。</li>
+          <li><strong>OPPO / 一加 / realme：</strong>App 内点检测行可直达「网络消息设置」（<code>NetworkMessageSettingsActivity</code>），核对 5G 消息/RCS 开关；若提示「禁止读取验证码保护」开启（<code>pref_key_forbid_read_verification_code=1</code>），请在短信设置里关闭它。</li>
+          <li><strong>vivo / 华为 / 荣耀 / 三星 / Google 信息：</strong>在各自信息 App 设置里查找「增强信息 / 5G 消息 / RCS 聊天功能 / Chat features」关闭；不同品牌菜单名称不同，App 内的检测与通知兜底不依赖菜单名硬编码。</li>
+          <li><strong>软件兜底分工（1.0.36 起通知兜底默认关闭）：</strong>「短信库新增监听兜底」默认开启（直接读系统短信库的 <code>sub_id</code>，卡槽与绑定手机号准确，只在广播丢失时补漏）；「5G 消息 / RCS 通知兜底」<strong>默认关闭</strong>，因为部分机型 5G 消息本来就会发普通短信广播（完整正文、卡槽准确、毫秒级响应），再开通知兜底会出现“摘要改写版慢几秒重复推送、SIM 显示未设置”干扰脚本按手机号领码。只有确认某台设备的消息完全不走广播也不进短信库时，才手动开启通知兜底并授予「通知使用权」。</li>
+          <li><strong>仅当手动开启通知兜底且系统是 Android 15 时再做：</strong>Android 15（如一加 13 ColorOS 15）默认隐藏第三方敏感通知正文（通知兜底保持关闭时无需此步骤）。用电脑连手机 USB 调试执行一次 <code>adb shell appops set io.smsrelay.collector RECEIVE_SENSITIVE_NOTIFICATIONS allow</code>（点 App 内「敏感通知正文读取（Android 15）」可直接复制命令）。执行后该项会显示“已允许读取敏感通知正文”，覆盖安装升级也保留。</li>
+          <li><strong>确认兜底效果：</strong>看「兜底捕获与去重统计」里的「通知兜底上报 / 库监听补漏 / 跨通道去重跳过 / 历史回放拦截 / 打码拦截」计数。1.0.36 起除正文与前缀比对外，还会比对验证码数字令牌：开启 5G 消息后若同一验证码既发普通短信广播、又弹「验证码: XXXX，请勿泄露…」摘要通知卡片（发件人显示品牌名），通知摘要版会被去重跳过，平台只收到带完整正文和准确手机号的短信主记录，只生成一条取码；刚开启通知使用权时通知栏原有的旧通知也只建基线不上传，旧验证码不会倒灌进取码池。</li>
+        </ol>
+        <p className="tutorial-note">方案来源（GitHub 上游核实）：<a href="https://github.com/pppscn/SmsForwarder/issues/756" target="_blank" rel="noreferrer">SmsForwarder #756</a>（作者确认纯 RCS 走 IP 数据网不发广播、无公开 API，只能监听信息 App 通知）、<a href="https://github.com/pppscn/SmsForwarder/issues/687" target="_blank" rel="noreferrer">#687</a>（作者建议关闭 5G 消息/免费网络短信/OPPO 服务信息）、<a href="https://github.com/pppscn/SmsForwarder/issues/651" target="_blank" rel="noreferrer">#651</a>（免费网络短信与 Android 15 敏感通知 AppOps）。固有边界：纯图片/视频无文字摘要的 RCS、信息 App 关闭系统通知或 ROM 把验证码打星时，文本通知无法还原完整正文，仍需关闭对应 RCS/MAAP 开关走普通 SMS。</p>
       </section>
     </div>
   );
@@ -1888,7 +1906,7 @@ function AndroidRootTutorial({ latest }: { latest: ReleaseEntry | null }) {
     <div className="tutorial-content">
       <p className="tutorial-lead">适用于 Magisk、KernelSU、APatch。第一版只保留 ARM 真机运行时：<strong>arm64-v8a / armeabi-v7a</strong>。</p>
       <div className="tutorial-warning">Root 模块只转发安装并启用模块后收到的新短信，不同步手机已有历史短信，也不会修改短信的已读、删除或归档状态。</div>
-      <div className="tutorial-warning">接入前必须关闭手机的「5G 消息 / 增强信息」（信息 App → 设置 → 5G 消息）。RCS 消息存放在短信应用自己的数据库里，不写入 <code>mmssms.db</code>，模块读取短信数据库同样拿不到，Root 权限也不例外。</div>
+      <div className="tutorial-warning">Root 模块监控的是系统 Telephony 短信库（<code>mmssms.db</code> 与 <code>content://sms/inbox</code>），<strong>不是监听短信广播</strong>：5G 消息开启后若运营商仍下发普通 SMS 并写入短信库，Root 模块照常监控；纯 RCS 只走数据网络、不进 <code>mmssms.db</code> 时 Root 读库也拿不到。Root <code>0.3.21+</code> 已内置与采集端 App 同款的多机型动态识别：进控制台「高级」页「多机型 5G / RCS 与验证码保护检测」卡片（或在 Root 终端运行 <code>sms-relay-runtime rcs-probe</code>），自动识别本机 ROM、默认短信 App 及真实存在的 <code>pref_rcs_maap_enable</code>（小米 MAAP，主开关关了也可能单独开着）、<code>switch_key_rcs_message</code>、免费网络短信与验证码保护开关，只读不改设置，可一键复制关闭命令在 Root 终端执行。若必须使用纯 RCS 通知转发，建议改用「安卓采集端 App 1.0.36+」手动开启通知兜底（同一 SIM 不要同时跑 Root 模块和采集端 App，避免平台重复采集提醒）。</div>
       <section className="tutorial-section" aria-labelledby="android-install-title">
         <h3 id="android-install-title">1. 安装模块</h3>
         <ol>
@@ -1896,14 +1914,16 @@ function AndroidRootTutorial({ latest }: { latest: ReleaseEntry | null }) {
             ? <><a className="tutorial-download" href={latest.download_url} download>下载 sms-relay-root-module-{latest.version_name}.zip</a>。</>
             : <>先在“总览”页的“发布历史”里下载最新的 Root 模块压缩包。</>}</li>
           <li>在 Magisk、KernelSU 或 APatch 的“模块”中选择“从存储安装”，选择 ZIP 后完成安装。</li>
-          <li>重启手机并确认模块已启用。打开模块应用，点击“执行”启动控制台并自动跳转；未自动跳转时手动打开 <code>http://127.0.0.1:35000/</code>。</li>
+          <li>首次安装模块，或从 <code>0.3.20</code> 之前的旧版本首次升级到 <code>0.3.20</code> 及更新版（如 <code>0.3.21</code>），请<strong>重启手机一次</strong>让新模块文件完整挂载生效（Root 模块不安装桌面 App，不存在“模块桌面应用图标”）。</li>
+          <li>重启后在 Root 管理器的模块页点击「执行 / Action」按钮（运行模块 <code>action.sh</code>）：默认会启动本机 Web 控制台并自动调起浏览器打开 <code>http://127.0.0.1:35000/#令牌</code>。</li>
+          <li>若管理器内置终端点击「执行」闪退：用 root 终端（Termux / MT 终端先执行 <code>su</code>）运行 <code>sh /data/adb/modules/sms-relay-root/action.sh web</code> 启动控制台（运行 <code>action.sh menu</code> 可看菜单、运行 <code>action.sh paths</code> 打印配置与目录路径），然后在浏览器手动打开 <code>http://127.0.0.1:35000/</code>，完整带令牌链接保存在 <code>/data/adb/sms-relay/run/web.url</code>。</li>
         </ol>
       </section>
       <section className="tutorial-section" aria-labelledby="android-config-title">
         <h3 id="android-config-title">2. 在后台创建设备并填写配置</h3>
         <ol>
           <li>点击本页“添加设备”，客户端选择“Android Root”，记录新生成且只显示一次的设备 UUID 和 HMAC 密钥。</li>
-          <li>打开模块应用，点击“执行”启动控制台；默认地址是 <code>http://127.0.0.1:35000/</code>，也可以手动输入该地址。</li>
+          <li>在 Root 管理器模块页点击「执行 / Action」启动控制台（Root 模块不装桌面 App）；默认地址是 <code>http://127.0.0.1:35000/</code>，也可以手动输入该地址（带令牌的完整链接见 <code>/data/adb/sms-relay/run/web.url</code>）。</li>
           <li>首次安装模块，或卸载后重新安装模块，都要重新填写服务器 IP 和端口、设备 UUID、HMAC 密钥；数据库路径留空，让模块自动检测 CE/DE Telephony 数据库。</li>
         </ol>
         <pre className="tutorial-code"><code>{[
@@ -1926,11 +1946,13 @@ function AndroidRootTutorial({ latest }: { latest: ReleaseEntry | null }) {
           '  "initial_sync_mode": "new_only",',
           '  "poll_interval_seconds": 3,',
           '  "watcher_idle_seconds": 1,',
+          '  "command_poll_interval_seconds": 20,',
           '  "max_backoff_seconds": 300,',
           '  "sms_database_path": ""',
           "}",
         ].join("\n")}</code></pre>
-        <p className="tutorial-note">默认使用 HTTP；把 transport_mode 改为 ws 或 mqtt 可切换通道，mqtt_topic 留空会自动生成标准设备主题。WS/MQTT 失败时由 fallback_to_http 回退 HTTP；配置保存后会原子替换并唤醒 worker，不需要重启。</p>
+        <p className="tutorial-note">默认使用 HTTP；把 transport_mode 改为 ws 或 mqtt 可切换通道，mqtt_topic 留空会自动生成标准设备主题。WS/MQTT 失败时由 fallback_to_http 回退 HTTP；command_poll_interval_seconds 是远程指令领取间隔（默认 20 秒，范围 5–300）。配置保存后会原子替换并唤醒 worker，不需要重启。</p>
+        <p className="tutorial-note"><strong>在线更新边界：</strong>已经是 <code>0.3.20</code> 及以上（含 <code>0.3.20</code>）的模块，在服务器更新到本版本后，于控制台「模块在线更新 → 检查模块更新 → 下载并安装更新」即可升级到最新 Root 版本，支持多管理器自动刷入 + 免重启热切换 + 失败回滚（保留 <code>/data/adb/sms-relay/</code> 配置与游标，不重传历史短信）；<code>0.3.20</code> 之前的旧版控制台执行的是旧刷入逻辑，首次升级请用第 1 节的本地 ZIP 刷入并重启一次。</p>
       </section>
       <section className="tutorial-section" aria-labelledby="android-check-title">
         <h3 id="android-check-title">3. 验证读取、SIM 和上传</h3>
@@ -1946,7 +1968,7 @@ function AndroidRootTutorial({ latest }: { latest: ReleaseEntry | null }) {
         <h3 id="android-troubleshoot-title">4. 未收到或延迟时怎么查</h3>
         <ul>
           <li><strong>没有记录：</strong>先看设备是否启用、UUID/密钥是否来自同一条设备记录、手机是否能访问服务器 IP 和端口。</li>
-          <li><strong>只有某个运营商或某类验证码收不到：</strong>基本是 RCS（5G 消息）下发。手机上能看到消息，但系统短信数据库里没有对应记录，关闭「5G 消息 / 增强信息」后即可恢复。</li>
+          <li><strong>只有某个运营商或某类验证码收不到：</strong>先在模块控制台看短信库诊断里有没有这条记录——数据库有而没上报，查 worker/队列与网络；数据库没有但信息 App 里能看到，多半是 RCS（5G 消息）、小米 MAAP 行业消息或免费网络短信走了数据通道。关闭对应开关后可恢复普通 SMS；也可单独用采集端 App 的通知兜底转发这类消息。</li>
           <li><strong>401：</strong>后台凭据被轮换或撤销，重新轮换设备凭据并在模块控制台替换密钥。</li>
           <li><strong>SIM 未识别：</strong>先看诊断中的 subscription；必要时手动绑定手机号，不要修改短信数据库。</li>
           <li><strong>有记录但延迟：</strong>检查 watcher 是否可用；不可用时才依赖补偿扫描。网络退避只处理失败重试，不会阻塞新短信第一次上传。</li>
@@ -1974,10 +1996,10 @@ function IosWebMessageTutorial() {
   return (
     <div className="tutorial-content">
       <p className="tutorial-lead">适用于 iPhone 6 / iOS 12 / Chimera rootful 越狱。官方 WebMessage 提供新短信事件，本伴生插件通过 HTTPS 主动上报，不需要电脑常开、同一 Wi-Fi、隧道或 WebSocket 客户端。</p>
-      <div className="tutorial-warning"><strong>预编译 deb，非源码包。</strong>旧版已在 iPhone 6 / iOS 12.5.8 / Chimera 核对安装、配置及收到新短信；0.1.1 新增默认 90 秒与手动配置。安装包检查不等于断网边界已真机验收；上游对 iOS 12 未充分测试，不要把 rootful 包安装到 rootless / RootHide。</div>
+      <div className="tutorial-warning"><strong>预编译 deb，非源码包。</strong>0.1.x 已在 iPhone 6 / iOS 12.5.8 / Chimera 核对安装、配置及收到新短信；0.2.2 同时包含新短信 HTTPS 上报与语音自动接听/录音/30 秒挂断/上传识别。0.2.2 修复了 0.2.1 安装后通话进程未重载导致语音 Hook 不生效、重传重复入库与窗口外误传录音的问题。不要把 rootful 包安装到 rootless / RootHide。</div>
       <div className="tutorial-download-panel">
         <div>
-          <span className="tutorial-badge">iOS 12 · rootful · 0.1.1 · 默认 90 秒</span>
+          <span className="tutorial-badge">iOS 12 · rootful · 0.2.2 · 短信 + 语音验证码</span>
           <h3>SMS Relay for WebMessage</h3>
           <p>仅含伴生插件和说明；官方 WebMessage 及越狱依赖由 Sileo 安装。首次安装默认关闭，不读取历史短信。</p>
           <a className="tutorial-download" href={WEBMESSAGE_DEB_PATH} download>下载 WebMessage 伴生插件 .deb</a>
@@ -1989,7 +2011,7 @@ function IosWebMessageTutorial() {
         </div>
       </div>
       <p className="tutorial-note">扫码手机必须能访问当前后台地址；localhost / 127.0.0.1 是电脑本机地址，不能给手机扫码使用。二维码用于下载，不会自动配置。</p>
-      <p className="tutorial-result">要从旧版固定 180 秒改为默认 90 秒，请直接安装 0.1.1 deb 升级伴生插件；保留现有配置、Token 和手机号，不卸载官方 WebMessage。平台 1.1.3 更新下载与教程，但升级服务器不会自动升级手机。已有接收接口和 10 分钟取码规则不变。</p>
+      <p className="tutorial-result">从 0.1.x / 0.2.0 / 0.2.1 升级请直接安装 0.2.2 deb，保留现有配置、Token 和手机号，不卸载官方 WebMessage。使用语音验证码需服务器为 1.2.5 及以上版本且本地识别模型就绪；升级服务器不会自动升级手机插件。</p>
       <section className="tutorial-section" aria-labelledby="webmessage-files-title">
         <h3 id="webmessage-files-title">先分清两个文件：安装包与配置</h3>
         <div className="tutorial-file-grid">
@@ -2014,13 +2036,13 @@ function IosWebMessageTutorial() {
           <li>Sileo 添加 <a href="https://sgtaziz.github.io/repo" target="_blank" rel="noreferrer">WebMessage 官方源</a>，安装 WebMessage 0.6.2，让 Sileo 处理依赖。</li>
           <li>在“设置 → WebMessage”设置独立的非空访问密码。官方进程仍监听 8180；不要填平台 Token，不要把 8180 映射到公网。</li>
           <li>官方 WebMessage 和伴生插件都没有独立桌面 App 图标；官方入口是“设置 → WebMessage”，伴生插件在后台运行。</li>
-          <li>官方包若要求注销，按 Sileo 提示完成。伴生包本身只重载 WebMessage，不自动注销或重启手机。</li>
+          <li>官方包若要求注销，按 Sileo 提示完成。伴生包只重载 WebMessage 并请求通话界面进程（InCallService）重新加载，不自动注销或重启整机。<strong>Chimera 半越狱千万不要点“重启整机”（会掉越狱）</strong>；如需手动刷新，只做“注销 / respring”。</li>
         </ol>
       </section>
       <section className="tutorial-section">
         <h3>2. 安装伴生插件</h3>
         <p>手机用 Filza 打开上方 deb 并安装，或通过 OpenSSH 上传后执行：</p>
-        <pre className="tutorial-code"><code>dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.1.1_iphoneos-arm.deb</code></pre>
+        <pre className="tutorial-code"><code>dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.2_iphoneos-arm.deb</code></pre>
         <p className="tutorial-note">deb 是越狱安装包，不是 ipa，不用爱思助手安装。没有 App 图标正常，也不需要启动 SMServer12 或 smsrelay3。</p>
       </section>
       <section className="tutorial-section">
@@ -2045,7 +2067,7 @@ function IosWebMessageTutorial() {
           <li>打开该文件的属性（不同 Filza 版本入口名称可能不同），设置所有者 root、组 wheel、权限 0600：只勾选所有者“读、写”，其余权限全部关闭。不使用 0777。</li>
           <li>保存后等一条新短信触发即可，不需要反复安装 deb、注销或重启整机。已经能正常上报的手机跳过本节，不覆盖现有配置。</li>
           <li>已有 OpenSSH 登录的用户也可用 root 导入，完整命令见上方安装说明。OpenSSH 只是连接服务，不代表自动免密码；plist 不是 SSH 登录文件。</li>
-          <li>新配置包含 Enabled、BaseURL、Token、RetryWindowSeconds。旧三字段配置在 0.1.1 中默认使用 90 秒，无需重填。公网地址必须 HTTPS；私网 IP 可 HTTP 测试，不要填写接口完整路径。</li>
+          <li>新配置包含 Enabled、BaseURL、Token、RetryWindowSeconds。旧三字段配置在 0.1.1 及以上版本默认使用 90 秒，无需重填。公网地址必须 HTTPS；私网 IP 可 HTTP 测试，不要填写接口完整路径。</li>
           <li>配置不必填手机号。当前核对的 WebMessage / Ve 没有现成本机 SIM 号码读取功能，在平台手动绑定即可；不要把含 Token 的配置发给他人或上传 GitHub，安装后清理多余副本。</li>
         </ol>
         <div className="tutorial-warning">不要覆盖官方的 <code>com.sgtaziz.webmessage.plist</code>，那是 WebMessage 自身设置；平台连接配置是 <code>com.smsrelay.webmessage.plist</code>。官方 Password、设备上报 Token、脚本取码令牌是三种不同凭据，不能混填。</div>
@@ -2071,13 +2093,24 @@ function IosWebMessageTutorial() {
         </ul>
         <h4>自己修改重试时间（无需重装）</h4>
         <ol>
-          <li>先确认伴生插件版本为 0.1.1。旧 0.1.0 / 0.1.0-1 的 180 秒写在程序内，只改配置无效。</li>
+          <li>先确认伴生插件版本为 0.1.1 及以上（当前推荐 0.2.2）。旧 0.1.0 / 0.1.0-1 的 180 秒写在程序内，只改配置无效。</li>
           <li>Filza 打开自己的 <code>com.smsrelay.webmessage.plist</code>，在原字典中添加或修改 <code>RetryWindowSeconds</code>，类型选整数，不要选择文本、布尔或浮点。</li>
           <li>允许整数 1–180：90 秒填 90，1 分钟填 60，3 分钟填 180。缺失、非法值或超出范围回退 90 秒；0 不代表无限重试。</li>
           <li>只改这个键，保留地址和 Token，保存后保持 root:wheel / 0600。新值从下条新短信起生效，已经排队的短信不续期，过期不复活。</li>
         </ol>
         <pre className="tutorial-code"><code>{'<key>RetryWindowSeconds</key>\n<integer>90</integer>'}</code></pre>
         <p className="tutorial-note">这里只是要加入原配置的片段，不能覆盖整个 plist。改完不需注销、重启手机或更新服务器。安装后无凭据报告在 <code>/var/mobile/Documents/sms-relay-webmessage-status.txt</code>；其中默认值不是自定义配置的实时读数。</p>
+      </section>
+      <section className="tutorial-section" aria-labelledby="webmessage-voice-title">
+        <h3 id="webmessage-voice-title">5.1 语音验证码：自动接听、录音与识别结果位置</h3>
+        <ol>
+          <li><strong>更新服务器：</strong>语音验证码依赖平台 1.2.5 及以上版本的语音识别服务。更新后在后台「语音识别」页确认本地识别模型已就绪（未就绪时可在服务器运行 155MB INT8 流式下载脚本，见更新说明），或配置云端 ASR 兜底。</li>
+          <li><strong>开启接听策略：</strong>在「语音识别」页开启接听窗口（或配置 always / hybrid 与主叫号段），设置接听延迟和自动挂断秒数（默认 30 秒）。手机每 15 秒同步一次策略，<strong>改完请等 15–20 秒再拨打测试电话</strong>。</li>
+          <li><strong>装完刷新：</strong>0.2.2 的 deb 内含通话接听 dylib（<code>SMSRelayVoiceAnswer</code>），没有桌面图标是正常的。Filza 安装后脚本会自动重载 WebMessage 并请求 InCallService 重新加载；为稳妥起见可在 Sileo 或 Filza 点一次「注销（respring）」。<strong>Chimera 不要点“重启整机”，注销不会掉越狱，整机重启会掉越狱。</strong></li>
+          <li><strong>通话与上传：</strong>匹配策略的来电会自动接听、切免提录音并在设定时间自动挂断；录音在挂断保存后由伴生插件每 15 秒扫描上传（失败在 10 分钟有效期内重试，服务端按内容哈希去重，不会重复生成记录）。</li>
+          <li><strong>结果在哪里看：</strong>识别出的文字和验证码可在① 后台「语音识别 → 最近语音来电识别记录」查看；② 进入「取码」池（<strong>默认 10 分钟有效，WS 投递成功或领取一次立即消耗</strong>，规则与短信验证码一致）；③ 安卓管理端底部「语音」页同步查看。</li>
+          <li><strong>录音效果边界：</strong>iOS 12 采用免提外放 + 本机麦克风录制（不 Hook mediaserverd 底层守护进程，避免半越狱白苹果风险）。对方播报清晰度受免提音量和环境噪声影响，请先打一通真实电话在「语音识别」记录里核对识别出的文字和验证码。</li>
+        </ol>
       </section>
       <section className="tutorial-section" aria-labelledby="webmessage-check-title">
         <h3 id="webmessage-check-title">6. 按顺序检查，不重复安装</h3>

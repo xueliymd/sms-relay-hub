@@ -6,10 +6,14 @@ import android.content.Intent
 import android.os.SystemClock
 import android.provider.Telephony
 import android.telephony.SmsMessage
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class SmsReceivedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+        val appContext = context.applicationContext
         val broadcastReceivedAtMillis = System.currentTimeMillis()
         val broadcastReceivedElapsedNanos = SystemClock.elapsedRealtimeNanos()
         val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
@@ -24,21 +28,28 @@ class SmsReceivedReceiver : BroadcastReceiver() {
         )
         val pendingResult = goAsync()
 
-        Thread {
+        // Pooled warm threads keep JCA Cipher/Mac thread-locals hot; no raw Thread allocation per SMS.
+        captureExecutor.execute {
+            var handedOffToRunner = false
             try {
-                if (SmsRelayRuntime.config(context) == null) {
-                    SmsRelayStatusStore(context).record("失败：尚未配置设备")
-                    return@Thread
+                val config = SmsRelayRuntime.config(appContext)
+                if (config == null) {
+                    SmsRelayStatusStore(appContext).record("失败：尚未配置设备")
+                    return@execute
                 }
-                // SIM metadata is enrichment only. A vendor/telephony provider can
-                // temporarily reject or omit SubscriptionInfo while the SMS itself
-                // is already available. Never drop the message because enrichment
-                // failed; the backend can reconcile the identity later from a
-                // configured SIM profile.
+                if (SmsCrossChannelDeduplicator.checkAndMark(appContext, sender, body, broadcastReceivedAtMillis)) {
+                    SmsRelayStatusStore(appContext).record("已由兜底通道捕获（跨通道去重跳过）")
+                    return@execute
+                }
+                // Start TCP/TLS handshake immediately, in parallel with SIM lookup and local DB encryption.
+                RelayHttp.warmUpAsync(config.baseUrl)
+
+                // SIM metadata is enrichment only. A vendor/telephony provider can temporarily reject
+                // or omit SubscriptionInfo while the SMS itself is already available.
                 var subscriptionMetadataFailed = false
                 val subscriptionSnapshot = try {
                     SmsRelayRuntime.captureSubscription(
-                        context = context,
+                        context = appContext,
                         slotIndexHint = subscriptionHints.slotIndex,
                         subscriptionIdHint = subscriptionHints.subscriptionId,
                     )
@@ -51,50 +62,48 @@ class SmsReceivedReceiver : BroadcastReceiver() {
                     body = body,
                     messageDateMillis = messageDate,
                     receivedAtMillis = broadcastReceivedAtMillis,
-                    // Preserve the broadcast slot even when optional
-                    // SubscriptionInfo enrichment is unavailable.
                     simSlot = subscriptionHints.slotIndex,
                     subscriptionSnapshot = subscriptionSnapshot,
-                    collectorInstanceId = CollectorIdentityStore(context).getOrCreate(),
+                    collectorInstanceId = CollectorIdentityStore(appContext).getOrCreate(),
                     collectorVersion = BuildConfig.VERSION_NAME,
                     collectorMode = "android_app",
                 )
-                val inserted = SmsRelayRuntime.repository(context).enqueue(payload)
-                if (!inserted) {
-                    SmsRelayStatusStore(context).record("重复消息已忽略")
-                    return@Thread
+
+                // Persist encrypted row asynchronously on a serial DB executor while the upload
+                // runner starts HTTP immediately using the in-memory payload. The runner awaits
+                // this Future before marking the DB row uploaded so local state cannot be lost.
+                val repository = SmsRelayRuntime.repository(appContext)
+                val persistFuture = dbExecutor.submit(Callable { repository.enqueue(payload) })
+
+                // 用户已暂停转发：只落库不上报，恢复后由队列自动补传。
+                if (!RelaySwitch.isEnabled(appContext)) {
+                    runCatching { persistFuture.get(5, TimeUnit.SECONDS) }
+                    SmsRelayStatusStore(appContext).record("已加入本地队列（转发已暂停，恢复后自动补传）")
+                    return@execute
                 }
-                // 用户已在磁贴/主界面暂停转发：短信仍写入本地队列（不丢数据），
-                // 但不发起任何上报；恢复转发后由队列自动补传。
-                // 没有这道闸门，"暂停"就只是停了前台服务，短信照样外发——开关名不副实。
-                if (!RelaySwitch.isEnabled(context)) {
-                    SmsRelayStatusStore(context).record("已加入本地队列（转发已暂停，恢复后自动补传）")
-                    return@Thread
-                }
-                ImmediateUploadPayloadStore.offer(payload, broadcastReceivedElapsedNanos)
-                SmsRelayStatusStore(context).record(
+
+                ImmediateUploadPayloadStore.offer(payload, broadcastReceivedElapsedNanos, persistFuture)
+                SmsRelayStatusStore(appContext).record(
                     if (subscriptionMetadataFailed) {
                         "已加入同步队列（SIM元数据暂不可用）"
                     } else {
                         "已加入同步队列"
                     },
                 )
-                // Start the upload thread directly from the SMS broadcast path.
-                // Do not start the dataSync foreground service again here. On Android 15/OPlus,
-                // repeatedly starting that service from every SMS can exhaust the service time
-                // budget and break later broadcasts. The persistent service is started by the
-                // application/boot path; this fast path only needs the direct uploader.
-                SmsRelayUploadRunner.triggerImmediate(context)
+                // Direct in-process uploader: do not start a new FGS per SMS on Android 15/OPlus.
+                // Broadcast finish is tied to pass completion (with runner-side 8s hard cap).
+                SmsRelayUploadRunner.triggerImmediate(appContext) {
+                    runCatching { pendingResult.finish() }
+                }
+                handedOffToRunner = true
             } catch (_: Exception) {
-                recordCaptureFailure(context)
+                recordCaptureFailure(appContext)
             } finally {
-                try {
-                    pendingResult.finish()
-                } catch (_: Exception) {
-                    // The broadcast is already leaving this process; no sensitive details are recorded.
+                if (!handedOffToRunner) {
+                    runCatching { pendingResult.finish() }
                 }
             }
-        }.start()
+        }
     }
 
     private fun recordCaptureFailure(context: Context) {
@@ -138,5 +147,11 @@ class SmsReceivedReceiver : BroadcastReceiver() {
 
     private companion object {
         const val CAPTURE_FAILURE_STATUS = "SMS capture failed"
+        val captureExecutor = Executors.newFixedThreadPool(4) { task ->
+            Thread(task, "sms-relay-capture").apply { isDaemon = true }
+        }
+        val dbExecutor = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "sms-relay-db-enqueue").apply { isDaemon = true }
+        }
     }
 }

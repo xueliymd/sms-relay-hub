@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     admin_password: str = ""
     database_url: str
     data_encryption_key: str
-    platform_version: str = "1.1.3"
+    platform_version: str = "1.2.6"
     public_base_url: str = ""
     relay_site: str = ":80"
     http_port: int = Field(default=80, ge=1, le=65535)
@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     hmac_skew_seconds: int = Field(default=300, ge=1, le=3600)
     release_manifest_path: str = ""
     mqtt_bridge_token: str = ""
+    voice_asr_model_dir: str = "/data/voice-models"
+    voice_asr_max_audio_bytes: int = Field(default=10 * 1024 * 1024, ge=64 * 1024, le=50 * 1024 * 1024)
+    voice_asr_local_timeout_seconds: int = Field(default=45, ge=5, le=180)
+    voice_asr_cloud_timeout_seconds: int = Field(default=25, ge=5, le=120)
+    voice_asr_num_threads: int = Field(default=2, ge=1, le=16)
 
     @field_validator("admin_token")
     @classmethod

@@ -11,15 +11,7 @@ object AccessibilityKeepAlive {
     const val serviceClassName = "io.smsrelay.collector.RelayKeepAliveAccessibilityService"
 
     fun isEnabled(context: Context): Boolean {
-        val enabledServices = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-        )
-        return AccessibilityServiceState.containsService(
-            enabledServices = enabledServices,
-            packageName = context.packageName,
-            serviceClassName = serviceClassName,
-        )
+        return AccessibilityServiceState.isAccessibilityEnabled(context)
     }
 
     fun openSettings(context: Context) {

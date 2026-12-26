@@ -12,11 +12,15 @@ WORKDIR /app
 COPY backend/ /app/
 COPY deploy/entrypoint.sh /usr/local/bin/sms-relay-entrypoint
 COPY --from=web-build /web/dist /app/app/static
-RUN pip install --no-cache-dir . \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir . sherpa-onnx \
+    && mkdir -p /data/voice-models \
     && addgroup --system relay \
     && adduser --system --ingroup relay relay \
     && chmod 0555 /usr/local/bin/sms-relay-entrypoint \
-    && chown -R relay:relay /app
+    && chown -R relay:relay /app /data/voice-models
 USER relay
 EXPOSE 39200
 ENTRYPOINT ["/usr/local/bin/sms-relay-entrypoint"]

@@ -1,6 +1,8 @@
 package io.smsrelay.collector
 
 import android.Manifest
+import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -18,8 +20,16 @@ object BackgroundRuntime {
     fun needsNotificationPermission(sdkInt: Int): Boolean = sdkInt >= Build.VERSION_CODES.TIRAMISU
 
     fun start(context: Context) {
-        startService(context, Intent(context, SmsRelayForegroundService::class.java))
+        runCatching {
+            startService(context, Intent(context, SmsRelayForegroundService::class.java))
+        }
     }
+
+    fun tryStart(context: Context): Boolean =
+        runCatching {
+            startService(context, Intent(context, SmsRelayForegroundService::class.java))
+            true
+        }.getOrDefault(false)
 
     /**
      * 停止前台服务：用户主动"暂停转发"时调用。
@@ -31,19 +41,23 @@ object BackgroundRuntime {
     }
 
     fun requestImmediateUpload(context: Context) {
-        startService(
-            context,
-            Intent(context, SmsRelayForegroundService::class.java)
-                .setAction(ACTION_UPLOAD_NOW),
-        )
+        runCatching {
+            startService(
+                context,
+                Intent(context, SmsRelayForegroundService::class.java)
+                    .setAction(ACTION_UPLOAD_NOW),
+            )
+        }
     }
 
     fun ensureKeepAlive(context: Context) {
-        startService(
-            context,
-            Intent(context, SmsRelayForegroundService::class.java)
-                .setAction(ACTION_KEEP_ALIVE),
-        )
+        runCatching {
+            startService(
+                context,
+                Intent(context, SmsRelayForegroundService::class.java)
+                    .setAction(ACTION_KEEP_ALIVE),
+            )
+        }
     }
 
     private fun startService(context: Context, intent: Intent) {
@@ -62,6 +76,33 @@ object BackgroundRuntime {
         val powerManager = context.getSystemService(PowerManager::class.java) ?: return false
         return powerManager.isIgnoringBatteryOptimizations(context.packageName)
     }
+
+    /** 持久“后台隐藏”偏好：最近任务不显示卡片，但前台服务与短信监听继续运行。 */
+    fun isHideFromRecentsEnabled(context: Context): Boolean =
+        context.getSharedPreferences(HIDE_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HIDE_FROM_RECENTS, false)
+
+    fun setHideFromRecents(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(HIDE_PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_HIDE_FROM_RECENTS, enabled).commit()
+        applyHideFromRecentsFlag(context.applicationContext, enabled)
+    }
+
+    fun applyHideFromRecents(activity: Activity) {
+        applyHideFromRecentsFlag(activity, isHideFromRecentsEnabled(activity))
+    }
+
+    private fun applyHideFromRecentsFlag(context: Context, enabled: Boolean) {
+        runCatching {
+            val manager = context.getSystemService(ActivityManager::class.java) ?: return@runCatching
+            for (task in manager.appTasks.orEmpty()) {
+                runCatching { task.setExcludeFromRecents(enabled) }
+            }
+        }
+    }
+
+    private const val HIDE_PREFS = "keep_alive_prefs"
+    private const val KEY_HIDE_FROM_RECENTS = "hide_from_recents"
 
     /**
      * 打开系统"电池优化"设置页，由用户自己手动把本应用设为"不优化/不受限制"。

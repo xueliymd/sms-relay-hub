@@ -584,10 +584,10 @@ $latestRootReviewFailures = [Collections.Generic.List[string]]::new()
 if ($rootServiceText -notmatch '(?m)^command_clock_seconds\(\)\s*\{' -or
     $rootServiceText -notmatch 'last_command_poll=-1' -or
     $rootServiceText -notmatch 'command_clock_uptime=\$\{command_clock_uptime%' -or
-    $rootServiceText -notmatch 'command_poll_fallback_elapsed=60' -or
+    $rootServiceText -notmatch 'command_poll_fallback_elapsed=20' -or
     $rootServiceText -notmatch '\|\*\[!0-9\]\*\|0\)' -or
     $rootServiceText -notmatch '\$command_now" -lt "\$last_command_poll' -or
-    $rootServiceText -notmatch 'COMMAND_POLL_INTERVAL_SECONDS=60') {
+    $rootServiceText -notmatch 'COMMAND_POLL_INTERVAL_SECONDS=20') {
     $latestRootReviewFailures.Add('command_poll_clock_regression_unguarded')
 }
 if ($rootServiceText -notmatch 'QUARANTINE_DIR' -or
@@ -829,7 +829,7 @@ Assert-Contains -Label 'Root dependency list mv' -Text $rootReadmeText -Pattern 
 Assert-Contains -Label 'Root dependency list chmod' -Text $rootReadmeText -Pattern '(?i)`chmod`'
 Assert-Contains -Label 'Root dependency list ln' -Text $rootReadmeText -Pattern '(?i)`ln`'
 Assert-Contains -Label 'Root dependency list rmdir' -Text $rootReadmeText -Pattern '(?i)`rmdir`'
-Assert-Contains -Label 'Root dependency list lock fallback' -Text $rootReadmeText -Pattern '(?i)flock.*目录锁|目录锁.*flock'
+Assert-Contains -Label 'Root dependency list lock fallback' -Text $rootReadmeText -Pattern '(?i)flock.*\u76ee\u5f55\u9501|\u76ee\u5f55\u9501.*flock'
 Assert-Contains -Label 'Root dependency list awk' -Text $rootReadmeText -Pattern '(?i)`awk`'
 Assert-Contains -Label 'Root quarantine docs' -Text $rootReadmeText -Pattern '(?i)400.*404.*409.*422|quarantine'
 Assert-Contains -Label 'Root machine outcome docs' -Text $rootReadmeText -Pattern 'local_body_invalid.*local_body_too_large|machine-readable'
@@ -840,7 +840,7 @@ Assert-Contains -Label 'Root JSON depth docs' -Text $rootReadmeText -Pattern '(?
 Assert-Contains -Label 'Root disabled config docs' -Text $rootReadmeText -Pattern 'config_disabled'
 Assert-Contains -Label 'Root top-level JSON body docs' -Text $rootReadmeText -Pattern '(?i)unique top-level|string.*top-level|top-level string'
 Assert-Contains -Label 'Root config atomic replacement docs' -Text $rootReadmeText -Pattern '(?i)atomic|\bmv\b|temporary'
-Assert-Contains -Label 'Root stop success required docs' -Text $rootReadmeText -Pattern '(?i)stop.*成功|stop.*success|stop_pending'
+Assert-Contains -Label 'Root stop success required docs' -Text $rootReadmeText -Pattern '(?i)stop.*\u6210\u529f|stop.*success|stop_pending'
 Assert-Contains -Label 'Root claim lifecycle docs' -Text $rootReadmeText -Pattern '(?i)run/inflight|unique.*claim|claim.*spool'
 Assert-Contains -Label 'Root behavior harness docs' -Text $rootReadmeText -Pattern 'tests/behavior\.sh|root_posix_runtime'
 Assert-Contains -Label 'Root behavior harness production execution' -Text $rootBehaviorText -Pattern '"\$REAL_SH"\s+"\$SERVICE"|"\$REAL_SH"\s+"\$UPLOADER"'
@@ -851,7 +851,7 @@ foreach ($platform in @('Magisk', 'KernelSU', 'APatch')) {
     Assert-Contains -Label 'Root README platform documentation' -Text $rootReadmeText -Pattern $platform
 }
 Assert-Contains -Label 'Root README external acceptance boundary' -Text $rootReadmeText -Pattern '(?i)source|static'
-Assert-Contains -Label 'Root README external acceptance boundary' -Text $rootReadmeText -Pattern '(?i)真机|real device|external'
+Assert-Contains -Label 'Root README external acceptance boundary' -Text $rootReadmeText -Pattern '(?i)\u771f\u673a|real device|external'
 
 & (Join-Path $PSScriptRoot 'verify_text_contract.ps1')
 

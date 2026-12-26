@@ -65,6 +65,32 @@ data class DeviceCommand(
 fun supportsDeviceCommands(clientType: String): Boolean =
     clientType == "android_app" || clientType == "root_module"
 
+fun supportsVoicePolicy(clientType: String): Boolean =
+    clientType == "android_app" || clientType == "root_module" || clientType == "ios_webmessage"
+
+data class VoiceAsrSummary(
+    val enabled: Boolean,
+    val primaryEngine: String,
+    val fallbackEngine: String,
+    val sherpaInstalled: Boolean,
+    val ffmpegAvailable: Boolean,
+    val modelFile: String?,
+    val localReady: Boolean,
+)
+
+data class DeviceVoicePolicyInfo(
+    val deviceId: String,
+    val enabled: Boolean,
+    val mode: String,
+    val windowActive: Boolean,
+    val windowRemainingSeconds: Int,
+    val answerDelaySeconds: Int,
+    val maxRecordSeconds: Int,
+    val autoHangup: Boolean,
+    val callerPrefixes: List<String>,
+    val allowUnknownCallers: Boolean,
+)
+
 /** 指令类型的中文名，与后端 store.DEVICE_COMMAND_TYPES 的说明一一对应。 */
 fun commandTypeLabel(value: String): String = when (value) {
     "query_battery" -> "查询电量"

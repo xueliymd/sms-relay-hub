@@ -45,3 +45,4 @@ com.smsrelay.webmessage.plist
 com.smsrelay.ve.plist
 *_tmp.py
 temp_test_*
+.audit_tmp/

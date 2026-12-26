@@ -22,6 +22,7 @@ object RelaySwitch {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_ENABLED, enabled).apply()
+            // commit() 同步落盘：用户切完开关立即划掉/杀进程时不能丢开关状态。
+            .edit().putBoolean(KEY_ENABLED, enabled).commit()
     }
 }

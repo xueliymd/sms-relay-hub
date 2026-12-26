@@ -1,8 +1,11 @@
 """In-process full-message delivery for authenticated administrator clients."""
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +45,7 @@ class AdminMessageWebSocketBroker:
         self._connections: dict[int, _Connection] = {}
         self._lock = asyncio.Lock()
         self.send_timeout_seconds = send_timeout_seconds
+        self._scheduled_tasks: set[asyncio.Task[int]] = set()
 
     async def add(self, websocket: Any, subscription: AdminMessageSubscription) -> None:
         async with self._lock:
@@ -54,6 +58,22 @@ class AdminMessageWebSocketBroker:
     async def count(self) -> int:
         async with self._lock:
             return len(self._connections)
+
+    def schedule(self, event: dict[str, Any]) -> asyncio.Task[int]:
+        """Start a broadcast without awaiting it, retaining a strong reference."""
+        asyncio.get_running_loop()
+        task = asyncio.create_task(self.publish(event))
+        self._scheduled_tasks.add(task)
+        task.add_done_callback(self._scheduled_done)
+        return task
+
+    def _scheduled_done(self, task: asyncio.Task[int]) -> None:
+        self._scheduled_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error("Admin message WebSocket delivery failed (%s)", type(error).__name__)
 
     async def publish(self, event: dict[str, Any]) -> int:
         async with self._lock:

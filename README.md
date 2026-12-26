@@ -2,7 +2,75 @@
 
 自托管的授权设备消息中转平台。Android 与 Root 客户端通过 HMAC 上报；iPhone 可使用受系统版本限制的“信息”个人自动化/快捷指令（Bearer）、iOS 12 WebMessage 伴生插件（Bearer），也可通过 Ve 通知 Hook 客户端（HMAC）上报。服务端把敏感字段用 AES-256-GCM 加密后保存到 PostgreSQL，并提供 WS 实时取码及 HTTP Claim 一次性领取接口。
 
-## 1.1.3：WebMessage 默认 90 秒与两款苹果插件教程
+## 1.2.6：多机型 5G / RCS 动态识别、Root 风险检测与语音验证码（当前最新）
+
+- 当前平台版本 `1.2.6`；安卓采集端 `1.0.36`（vc 37）、安卓管理端 `1.0.17`（vc 18）、Root 模块 `0.3.21`（vc 33）、iOS WebMessage 伴生插件 `0.2.2`。
+- **GitHub 参考方案与实测取舍**：参考 `pppscn/SmsForwarder` [#756](https://github.com/pppscn/SmsForwarder/issues/756)（作者确认纯 RCS 走 IP 不发广播、无公开 API，只能监听信息 App 通知）、[#687](https://github.com/pppscn/SmsForwarder/issues/687)（关闭 5G/免费网络短信/OPPO 服务信息）、[#651](https://github.com/pppscn/SmsForwarder/issues/651)（免费网络短信与 Android 15 敏感通知 AppOps）等已核实结论；在通知兜底之上额外做了多机型开关键动态识别，并将通知兜底改为默认关闭以保留准确卡槽与毫秒级主通道。
+- **安卓采集端多机型 RCS 协同**：短信广播极速主通道 + 短信库新增监听补漏（默认开启，SIM/`sub_id` 准确）+ 5G/RCS 通知兜底（**默认关闭**，仅纯 RCS 不走广播不进短信库时手动开启；手动开启时支持 45 秒验证码数字令牌跨通道去重、短信库语义核对、防历史通知回放保护，不会重复推两条或干扰按手机号领码脚本）。内置 MIUI MAAP（`pref_rcs_maap_enable`）、ColorOS 5G 消息与禁止读取验证码保护等开关键动态探测与直达跳转；Android 15 敏感通知正文 AppOps 状态检测与一键复制 ADB 授权命令（使用标准 `android:receive_sensitive_notifications` OPSTR）。
+- **Root 模块 `0.3.21` 多机型动态识别**：原生 Go `rcs-probe` 只读引擎（Web 控制台「高级」卡片 + CLI JSON 输出），自动识别 ROM 家族、SDK、默认短信 App 与真实存在的 RCS/MAAP/免费网络短信/验证码保护开关，一键复制 Root 关闭命令，严格只读不改系统设置。支持 `0.3.20+` 在线更新免重启热切换。
+- **语音验证码识别**：服务端 SenseVoiceSmall（本地离线模型为主 + OpenAI 兼容 ASR API 备用）识别来电语音并提取验证码，Root / 安卓 App / iOS 0.2.2 伴生插件协同。
+- 完整服务器更新说明见 [`deploy/UPDATE-1.2.6.md`](deploy/UPDATE-1.2.6.md)，GitHub Releases 附件与恢复说明见 [`docs/GITHUB_UPLOAD.md`](docs/GITHUB_UPLOAD.md) 和 [Releases](https://github.com/xueliymd/sms-relay-hub/releases)。
+
+## 从 GitHub 拉取到本地编译更新
+
+下面命令都在仓库根目录执行。注意：Git 源码快照不包含你的私有签名库、`.env`、数据库或语音识别模型权重。
+
+1. **拉取最新代码**（首次用 `git clone https://github.com/xueliymd/sms-relay-hub.git`，已有本地仓库用 `git pull --ff-only origin main` 或 `git switch --detach v1.2.6`）。
+
+2. **只更新服务器容器（本地源码直接重建，保留原数据库与 `.env`）**：
+   - 先备份：备份整个 `deploy/.env` 与 PostgreSQL（`docker compose -p deploy exec -T postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup.sql`，或在服务器上用更新包自带的 `deploy/apply-update.sh` 自动备份+回滚）。
+   - 把原服务器的 `deploy/.env` 拷回仓库 `deploy/.env`（不要覆盖已有密钥）。
+   - 本地源码直接构建启动：`docker compose -p deploy --env-file deploy/.env -f deploy/compose.yml up -d --build app caddy`（**不要加 `down -v`**，`-p deploy` 必须与线上原 Compose 项目名一致，否则会用空数据库卷！）。
+   - 语音模型首次需要下载到容器卷：`docker compose -p deploy --env-file deploy/.env -f deploy/compose.yml exec -T app sh < deploy/download-voice-model.sh`（已下载会自动跳过）。
+   - 若在 Windows 本地打包给服务器上传，顺序为：先执行下面的客户端 `publish-update.ps1`（更新 `release-catalog.json` 和 `web/public/assets`）→ 执行 `deploy/package-update.ps1 -Output deploy/dist/sms-relay-hub-update.zip -ReleaseHistory 1`（只打包各端最新一版，约 20MB）→ 服务器按 `UPDATE-1.2.6.md` 执行 `apply-update.sh`（自动先备份再重建镜像，失败自动回滚）。
+
+3. **网页后台本地测试/编译**：
+   ```powershell
+   cd web
+   npm ci
+   npm test -- --run
+   npm run build
+   cd ..
+   ```
+   正式部署时 `deploy/Dockerfile` 已在镜像内自动执行 `npm ci` 和 `npm run build`，无需手工把 `web/dist` 传服务器。
+
+4. **安卓采集端 App 编译与签名发布**（需 JDK 17+ 与 Android SDK 34/35，签名私钥自备）：
+   - 签名配置默认放在 `%USERPROFILE%\.sms-relay\signing\release-signing.properties`（含 `RELEASE_STORE_FILE` / `RELEASE_STORE_PASSWORD` / `RELEASE_KEY_ALIAS` / `RELEASE_KEY_PASSWORD`，格式见 `android/build.gradle.kts`）。**没有这个私有签名库编出的包，签名不一致无法覆盖安装线上已装 App！**
+   - 修改代码后先在 `android/app/build.gradle.kts` 递增 `versionCode` / `versionName`，然后执行：
+     ```powershell
+     $env:ANDROID_HOME = $env:ANDROID_SDK_ROOT = "C:\你的路径\Android\Sdk"
+     $env:JAVA_HOME = "C:\你的路径\jdk-17"
+     .\android\build-release.ps1
+     .\android\publish-update.ps1 -ApkPath android/app/build/outputs/apk/release/app-release.apk -Notes "更新说明"
+     ```
+     `publish-update.ps1` 会校验包名、版本和签名证书 SHA-256（必须与上一版一致，否则旧用户无法覆盖安装），再写入 `web/public/assets/releases/android/<vc>/` 与 `release-catalog.json`。手机端「检查软件更新」读的就是服务器里的这份目录。
+
+5. **安卓管理端 App 编译**：同采集端签名规则，`manager-android/build-release.ps1` → `manager-android/publish-update.ps1 -ApkPath manager-android/app/build/outputs/apk/release/app-release.apk -Notes "更新说明"`。
+
+6. **Root 模块编译与打包**（Go 1.25+，无需 Android SDK / NDK，`modernc.org/sqlite` 纯 Go 实现支持交叉编译）：
+   ```powershell
+   $env:CGO_ENABLED = "0"
+   Push-Location clients/root-module/native/runtime
+   go test ./...
+   $env:GOOS = "linux"; $env:GOARCH = "arm64"
+   go build -trimpath -ldflags="-s -w" -o ../../bin/runtime-linux-arm64 .
+   $env:GOARCH = "arm"; $env:GOARM = "7"
+   go build -trimpath -ldflags="-s -w" -o ../../bin/runtime-linux-arm .
+   Pop-Location
+   # 修改 clients/root-module/module.prop 的 version / versionCode 后：
+   .\clients\root-module\pack.ps1
+   .\clients\root-module\publish-update.ps1 -ArchivePath clients/root-module/dist/sms-relay-root-module.zip -Notes "更新说明"
+   ```
+   `pack.ps1` 的 `-Output` 相对路径是按 `clients/root-module` 目录解析的，因此上面保持默认路径最稳妥。
+
+7. **iOS WebMessage 伴生插件打包**（预编译/交叉编译环境按 `clients/webmessage-relay/README.md`；纯 Python 打包校验脚本：`python clients/webmessage-relay/build_package.py --help`）。普通用户无需编译，Release / 平台「演示教程」已提供预编译 deb。
+
+8. **推送 GitHub 前自检**（与仓库 CI 一致）：
+   - `powershell -ExecutionPolicy Bypass -File clients/tests/verify_vectors.ps1`（签名向量、Root 行为与文本契约）
+   - `powershell -ExecutionPolicy Bypass -File android/tests/ci_workflow_contract.ps1`（以及 `fast_path_contract.ps1`、`subscription_snapshot_contract.ps1`、`rcs_fallback_contract.ps1`）
+   - `backend` 下 `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`；`web` 下 `npm test -- --run && npm run build`
+
+## 1.1.3：WebMessage 默认 90 秒与两款苹果插件教程（历史备份记录）
 
 **GitHub 备份修订：v1.1.3-r1。** 原 v1.1.3 标签保留，不覆盖历史；r1 修正 Android CI 的 SDK 包名参数、补齐更新包链接到的备份教程，并加入干净环境的后端、前端、客户端与容器构建检查。平台及手机功能版本仍分别为 1.1.3 / WebMessage 0.1.1，已部署用户不必仅为 CI 修复重装。恢复时选 main 或 v1.1.3-r1；发布附件和核验结果以 [Releases](https://github.com/xueliymd/sms-relay-hub/releases) 为准。
 

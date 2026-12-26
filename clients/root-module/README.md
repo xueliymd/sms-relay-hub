@@ -31,12 +31,35 @@ Android 短信 Provider
 
 KernelSU 和 Magisk 的流程也是“模块 -> 从存储安装 -> 选择 ZIP -> 重启”。
 
+## 在线更新、原生更新源与免重启热切换（0.3.20 起）
+
+- **模块内在线更新：** 本机控制台「高级」Tab 点“检查更新 / 下载并安装更新”，会从已配置的 `base_url` 请求 `/api/v1/releases/root/latest`，核对 `size_bytes` 与 `SHA-256` 后调用管理器 CLI 刷入（兼容 APatch `/data/adb/apd` 等、KernelSU `ksud`、Magisk `magisk` 多路径候选，前一个失败自动试下一个）。
+- **APatch / Magisk 暂存目录免重启热切换：** `apd module install` 和 `magisk --install-module` 默认只把新文件解压到 `/data/adb/modules_update/<id>` 并在正式目录放 `update` 标记（等重启才切换）。0.3.20 在刷入成功后会自动：停止旧 worker → 把 `modules_update` 新目录原子换入正式模块目录（保留管理器 `disable`/`skip_mount` 标记与 `updateJson=` 配置，清理 `update` 标记）→ 通过 `action.sh start` 拉起新版 worker 并核对 PID 存活；任一步失败自动回滚旧目录并重启旧服务。配置、游标、队列都在 `/data/adb/sms-relay/`（模块目录之外），热切换不会覆盖、不会重置游标全量重传历史短信。若转发原本处于用户暂停状态（存在 `/data/adb/sms-relay/disabled`），热切换只更新文件、不擅自启动。
+- **APatch / Magisk / KernelSU 管理器原生“更新”按钮：** 控制台保存配置时会往 `module.prop` 写入 `updateJson=<平台地址>/api/v1/releases/root/update.json`，管理器模块页即可直接检测更新并下载 zip（`zipUrl` 和 `changelog.md` 由平台提供）。管理器内手动刷入 zip 时，管理器仍按自身逻辑重启生效（或在 Root 控制台用上面的在线更新走免重启热切换）。
+
+## 多机型 5G / RCS 与验证码保护动态检测（0.3.21 起）
+
+- **监控方式先说明白**：Root 模块通过 `content://sms/inbox` 增量 + `mmssms.db` 游标读取系统短信库，**不是监听 `SMS_RECEIVED` 广播**。开启 5G 消息后，若运营商仍把短信作为普通 SMS 下发并写入短信库（一加 13 实测 ColorOS 开启 5G 消息仍会同时发普通 SMS 广播并入库），Root 模块照常监控且带准确 SIM/手机号；但纯 RCS 或小米 MAAP（`pref_rcs_maap_enable`）只走数据网络、不写入短信库时，Root 从短信库读不到。
+- **Web 控制台「高级」Tab 新增「多机型 5G / RCS 与验证码保护检测」卡片**（打开控制台自动只读检测一次，也可点「立即检测本机 5G / RCS」重测）：
+  - 自动识别 ROM 家族（MIUI/HyperOS、ColorOS/OxygenOS、EMUI/HarmonyOS/MagicOS、OriginOS/FuntouchOS、Samsung OneUI、AOSP）、Android 版本与 SDK、默认短信 App 包名（`settings get secure sms_default_application` + `cmd package resolve-activity` 回退）。
+  - 跨 `System / Secure / Global` 读取真实存在的键（不存在的键不会误报为“已关闭”）：`pref_rcs_maap_enable`（小米 MAAP）、`pref_rcs_enable`、`switch_key_rcs_message`、`rcs_enable_cm`、`pref_free_network_sms_enable` / `free_network_sms_switch`、`rcs_switch` / `hw_rcs_switch`，以及验证码保护键 `pref_key_forbid_read_verification_code`、`sms_verify_code_protect`、`key_sms_verify_code_protect`。
+  - **严格只读**：只执行 `settings get`，绝不自动修改系统设置。发现开启风险时给出具体原因与一键复制的 `settings put <namespace> <key> 0` 命令（需用户在 Root 终端执行，执行后重进一次短信 App 设置使开关刷新）。
+  - 「导出诊断」报告也会带上最近一次 RCS/RCS 风险摘要（不含短信正文与密钥）。
+- **命令行输出 JSON 报告**（Root 终端或电脑 `adb shell "su -c ..."`）：
+  ```sh
+  /data/adb/modules/sms-relay-root/bin/runtime-linux-arm64 rcs-probe
+  # arm 32 位设备用 bin/runtime-linux-arm；若已挂载到 PATH 也可直接：
+  sms-relay-runtime rcs-probe
+  ```
+  输出字段：`brand` / `model` / `sdk` / `rom_family` / `default_sms_package` / `observations`（本机存在的键）/ `enabled_risks`（开启项）/ `warnings` / `suggested_fixes` / `coverage_note`。
+- **排障建议**：优先让验证码走普通 SMS 入库（关闭检测出的 MAAP / 免费网络短信 / 验证码保护），Root 模块路径最快、SIM 最准；若必须使用纯 RCS 通知转发，可在该 SIM 上改用「安卓采集端 App 1.0.36+」（不要同 SIM 同时跑 Root 模块和采集端 App，避免平台重复采集提醒）。
+
 ## 包内内容
 
 | 文件 | 用途 |
 | --- | --- |
 | `service.sh` | 开机启动扫描和上传服务 |
-| `action.sh` | Root 管理器里的状态/停止/恢复操作 |
+| `action.sh` | Root 管理器 Action：打开本地控制台、状态/停止/恢复、目录路径与菜单 |
 | `system/bin/sms-relay-runtime` | 原生短信读取、游标、SIM 元数据和 HMAC 工具 |
 | `system/bin/sms-relay-upload` | 读取 spool、签名并上传到后端 |
 | `system/bin/sms-relay-wake` | 触发立即扫描的唤醒入口 |
@@ -74,6 +97,7 @@ KernelSU 和 Magisk 的流程也是“模块 -> 从存储安装 -> 选择 ZIP ->
   "initial_sync_mode": "new_only",
   "poll_interval_seconds": 3,
   "watcher_idle_seconds": 1,
+  "command_poll_interval_seconds": 20,
   "max_backoff_seconds": 300,
   "sms_database_path": "",
   "allow_query_battery": false,
@@ -88,7 +112,7 @@ KernelSU 和 Magisk 的流程也是“模块 -> 从存储安装 -> 选择 ZIP ->
 
 ### 远程控制授权
 
-Web 控制台“远程控制授权”中的三项默认全部关闭。后台下发指令后，设备会正常领取并回传明确结果；若授权未开启，结果为 `command_not_authorized`，不会静默失败。
+Web 控制台“远程控制授权”中的三项默认全部关闭。后台下发指令后，设备会正常领取并回传明确结果；若授权未开启，结果为 `command_not_authorized`，不会静默失败。远程指令默认每 20 秒轮询一次，可通过 `config.json` 中的可选字段 `command_poll_interval_seconds` 调整：仅接受非负整数（纯数字），合法范围会收敛（clamp）到 `5..300` 秒，缺失或非法值（如字符串、负数、小数、布尔值）回退为默认 20 秒，修改后随配置热重载生效。
 
 - `allow_query_battery`：允许后台查询电量与充电状态。
 - `allow_query_recent_sms`：允许后台读取最近 5 条短信；发件人会打码，正文最多返回 200 个字符。
@@ -146,9 +170,83 @@ http://127.0.0.1:35000/
 
 控制台只监听回环地址，局域网和公网无法访问。页面关闭后连续 10 分钟没有心跳，控制台进程自动退出；短信转发 worker 不受影响。
 
-可以修改后台地址、私网 HTTP 开关、启用状态和设备 ID。页面内的“高级设置”提供短信数据库自动检测/手动路径、监听空闲等待、补偿扫描、网络退避上限和 Android 用户 ID；“短信上报通道”提供 HTTP、WebSocket、MQTT 和 HTTP 回退设置。`sms_database_path` 留空表示自动检测；手动填写时只接受 TelephonyProvider 下的 `mmssms.db`，保存前做只读打开、`sms` 表、必要字段和最大 ID 验证。无效路径不会覆盖当前有效配置，模块不会修改短信已读、删除或归档状态。已有 HMAC 密钥只显示“已设置”，不会回显；只有勾选替换并输入新密钥时才会更换。点击“保存并热生效”后会原子替换配置并唤醒 worker，不需要重启手机。
+可以修改后台地址、私网 HTTP 开关、启用状态、设备 ID、HMAC 密钥、上报通道和高级参数。`sms_database_path` 留空表示自动检测；手动填写时只接受 TelephonyProvider 下的 `mmssms.db`，保存前做只读打开、`sms` 表、必要字段和最大 ID 验证。无效路径不会覆盖当前有效配置，模块不会修改短信已读、删除或归档状态。已有 HMAC 密钥只显示“已配置”状态，不会回显；只有勾选替换并输入新密钥时才会更换。点击“保存并热生效”后会原子替换配置并唤醒 worker，不需要重启手机。
 
-控制台使用“快速配置 / 上报通道 / 高级诊断”三个分区卡片布局；顶部固定标题和分区导航，状态卡单独显示服务状态与待处理数量，保存按钮固定在底部。手机窄屏下分区导航可横向滑动，表单和按钮自动切换单列，避免所有设置挤在一页。
+### GKD 风格浅色 UI 与底部 4 个 Tab
+
+控制台 UI 与安卓 App（1.0.32）的 GKD 浅色风格保持一致：
+
+- 页面与吸顶头部背景统一为浅灰白 `#F7F8FC`，`<meta name="theme-color" content="#F7F8FC">`、`<meta name="color-scheme" content="light">`；viewport 含 `viewport-fit=cover`，顶部和底部固定区域都使用 `env(safe-area-inset-top)` 与 `env(safe-area-inset-bottom)` 避开挖孔、状态栏与手势条。
+- 顶部只有大标题「短信中转」+ 一行状态摘要（`Root 转发 · 当前状态 · 队列 N 条`），右侧为轻量状态胶囊 `#status` 与内联 SVG 刷新按钮 `#refresh_now`，没有深色大色块。
+- 内容区为白底 `#FFFFFF`、圆角 16px、细边框 `#EEF0F5` 卡片；卡片标题统一配内联 SVG 线性小图标和右侧 chevron（点击标题可折叠/展开，默认全部展开）。开关统一为 `#2563EB` 蓝色滑动 switch；主按钮实心蓝、次按钮浅蓝底深蓝字、危险按钮（如「清空日志」）浅红底红字；按钮文字 `white-space:nowrap` 不折成两行，label 与数值对齐。
+- 图标全部为内联 SVG，JS/CSS 全部内联，无任何外部 CDN `<script src>` 或外部样式表，无外网也能秒开，并满足原有 CSP（`default-src 'self'`）。
+- 底部固定毛玻璃浅白导航栏（`rgba(255,255,255,0.96)`、顶部分隔线、底部安全区 padding）含 4 个 tab：
+
+| 底部 Tab | `data-nav` / `data-tab` | 面板 id（兼容旧锚点） | 包含功能 |
+| --- | --- | --- | --- |
+| 首页 | `home` / `quick` | `panel-quick` | 服务状态与队列 `status-card`、转发总开关 `enabled`（表单干净时拨动自动保存热生效）、监听/队列/最近状态、快速刷新/跳转按钮、配置目录与 `web.url` 路径一键复制 |
+| 配置 | `config` / `transport` | `panel-transport` | 平台地址 `base_url`、私网 HTTP 开关、设备 ID、HMAC 密钥与替换确认、扫码/图片/粘贴导入配置、HTTP/WS/MQTT 上报通道与回退、MQTT 参数 |
+| 高级 | `advanced` / `advanced` | `panel-advanced` | 高级设置（机型兼容与延迟排查）：数据库路径验证/重检、Android 用户 ID、监听空闲、补偿扫描、网络重试；远程指令授权 3 个开关；语音接听与识别（后台语音策略驱动的录音同步说明）；模块在线更新检查与安装 |
+| 日志 | `logs` / `logs` | `panel-logs` | 运行诊断 `runtime_diagnostic`、脱敏状态快照 JSON、立即刷新/复制诊断/导出日志文本，以及会话事件流列表与浅红底「清空日志」（只清会话列表，不动短信队列和配置） |
+
+底部导航点击只切换 section 的显示与隐藏，**不刷新页面、不重新请求覆盖表单**，未保存输入完整保留；URL hash（`#home`/`#config`/`#advanced`/`#logs`，兼容 `#quick`/`#transport`）与 `localStorage` 键 `sms-relay-web-tab` 都会记住当前 tab。首次通过 `web.url` 的 `/#<token>` 打开时，脚本把 token 存入 `sessionStorage`（键 `sms-relay-web-token`），随后用 `history.replaceState` 把地址栏 hash 替换为当前 tab，不把会话令牌留在地址栏。
+
+关于远程指令、语音和 SIM/日志的边界说明：
+
+- 远程指令：Root 模块现有远程指令能力是「查询电量 / 查询最近短信 / 触发立即上传」的授权开关（`allow_query_battery`、`allow_query_recent_sms`、`allow_trigger_upload`），全部保留在「高级」页；模块由 worker 轮询后台指令，不新增本机 HTTP 指令接口。
+- 语音接听/识别：Root 模块本身不接管通话接听（接听能力属于 Android App），Root 侧在 `service.sh` 的指令轮询周期（默认 20 秒，可用 `command_poll_interval_seconds` 配置）执行 `voice-sync`：当后台语音策略启用（`enabled=true` 且 `mode != off`）、模块已启用转发时，扫描 BCR 与系统通话录音目录；窗口模式收取窗口期及窗口刚结束宽限期内的录音，`always`/`hybrid` 在窗口外按号码前缀与未知来电规则收取近期录音。因此「高级」页展示真实工作机制说明，不伪造本地接听开关。
+- SIM 卡槽：Root 模块按 `sub_id -> subscription_id -> simSlotIndex` 自动识别双卡并随上报加密携带（无本地手动 SIM 映射配置项），本机双卡识别不需要额外配置。
+- 日志：模块为保护隐私把 worker 标准输出丢弃、不落盘短信正文/手机号日志，也没有读取日志文件的 HTTP 接口。「日志」页基于现有 `/api/status` 与浏览器内操作记录提供脱敏快照、会话事件流、复制/导出与清空；「清空日志」绝不清空待上传队列。
+
+### Action 菜单与手动路径（避免跳转闪退）
+
+`action.sh` 没有任何 `am start` 跳转文件管理器或 `file://` 目录的逻辑，也不会强跳第三方文件管理器：
+
+- 无参 / `web` / `console`：按需启动控制台并用 `am start` 打开 `http://127.0.0.1:35000/#<token>` 浏览器链接（成功只输出 `web_opened`，与现有测试契约一致；若浏览器 intent 失败，在 stderr 打印手动地址、`web.url` 与配置路径提示，绝不打印令牌本身）。
+- `menu`（别名 `ui`）：打印清爽菜单，顶部列出当前配置目录、`/data/adb/sms-relay/config.json`、`/data/adb/sms-relay/run/web.url` 和当前服务状态。支持序号操作：打开 Web 控制台、重看路径说明、**手动输入目录或文件绝对路径查看**、复制路径（有 `termux-clipboard-set` 时自动复制，否则打印供长按复制）、启动/停止转发、刷新状态。非交互环境（stdin EOF）直接打印菜单并正常以退出码 0 结束，不会卡住。菜单内所有子操作都在子 shell 执行，失败不会中断菜单。
+- `paths`（别名 `info`）：非交互打印配置目录、配置文件路径、`web.url` 路径、本机控制台地址（不含 token）和当前状态，退出码 0。
+- `view <路径>`（别名 `open-path`）：手动输入或参数传入绝对路径查看。目录则列出文件并打印可手动粘贴的目录地址；`.json` 文件做内容预览并自动把 `hmac_secret`、`mqtt_password`、`token` 的值替换为 `******`（最多 80 行）。相对路径、不存在路径返回退出码 1，正常查看返回 0。
+
+在 Root 终端手动路径查看示例：
+
+```sh
+sh /data/adb/modules/sms-relay-root/action.sh paths
+sh /data/adb/modules/sms-relay-root/action.sh view /data/adb/sms-relay
+sh /data/adb/modules/sms-relay-root/action.sh view /data/adb/sms-relay/config.json
+sh /data/adb/modules/sms-relay-root/action.sh menu
+```
+
+### UI 保留清单（DOM id、JS 函数、HTTP 接口与请求体）
+
+全部 42 个原有 DOM id 原样保留且唯一（单测断言 `count == 1`）：
+
+- 状态与鉴权：`status`、`service_status`、`pending_count`、`manual_auth_box`、`manual_token_input`、`apply_manual_token`
+- 表单与基础开关：`config`、`enabled`、`base_url`、`allow_insecure_local_http`、`device_id`、`hmac_secret`、`replace_hmac_secret`
+- 扫码导入：`scan_qr`、`stop_qr`、`choose_qr_image`、`qr_video`、`qr_image`、`qr_text`、`import_qr`
+- 上报通道：`transport_mode`、`fallback_to_http`、`mqtt_broker_url`、`mqtt_topic`、`mqtt_username`、`mqtt_password`
+- 远程指令授权：`allow_query_battery`、`allow_query_recent_sms`、`allow_trigger_upload`
+- 高级与数据库：`sms_database_path`、`validate_database`、`redetect_database`、`database_diagnostic`、`android_user_id`、`watcher_idle_seconds`、`poll_interval_seconds`、`max_backoff_seconds`
+- 在线更新与保存：`module_update_status`、`check_module_update`、`install_module_update`、`runtime_diagnostic`、`save`
+
+原有 JS 函数全部保留（同名可直接调用）：`showManualAuth`、`explainError`、`api`、`stopQR`、`importQRText`、`detectQRFrame`、`scanQR`、`readQRImage`、`load`、`showDatabase`、`loadStatus`、`databaseRequest`、`checkModuleUpdate`、`installModuleUpdate`。新增组织函数：`resolveTabName`、`activateTab`、`switchTab`、`buildPayload`、`captureSnapshot`、`updateDirtyUI`、`validatePayload`、`focusInvalidField`、`applyConfigView`、`performSave`、`appendLog`、`buildDiagnosticText`、`copyText`、`formatTime` 等。状态轮询保持 `setInterval(loadStatus,3000)`，心跳保持 30 秒 `POST /api/heartbeat`。
+
+所有接口路径、请求头（`X-SMS-Relay-Token`）与请求/响应 JSON 字段 100% 保持 Go handler 原有契约（未改任何 handler API）：
+
+| 方法与路径 | 请求体 JSON | 响应 |
+| --- | --- | --- |
+| `GET /api/config` | 无 | `webConfigView`（含 `has_hmac_secret`、`has_mqtt_password`，不回显密钥） |
+| `POST /api/config` | 固定 20 个字段：`enabled`、`base_url`、`allow_insecure_local_http`、`transport_mode`、`fallback_to_http`、`mqtt_broker_url`、`mqtt_topic`、`mqtt_username`、`mqtt_password`、`device_id`、`android_user_id`、`poll_interval_seconds`、`max_backoff_seconds`、`watcher_idle_seconds`、`sms_database_path`、`allow_query_battery`、`allow_query_recent_sms`、`allow_trigger_upload`、`replace_hmac_secret`、`hmac_secret` | `webConfigView`；失败 `{error: code}` |
+| `GET /api/status` | 无 | `webStatusView`：`state`、`detail`、`pending_count`、`updated_at`、`database_path`、`database_source`、`database_max_id`、`database_columns`、`database_error`、`reader_mode`、`database_cursor`、`database_updated_at` |
+| `POST /api/database/validate` | `{"path":"...","android_user_id":0}` | 200 或 422 均返回 `webDatabaseView`（`valid`、`path`、`source`、`error_code`、`max_id`、`rows`、`columns`） |
+| `POST /api/database/redetect` | `{"android_user_id":0}` | 成功时清除手动路径并热重载，返回 `webDatabaseView` |
+| `POST /api/enrollment` | `{"qr_text":"..."}` | 成功返回 `webConfigView` 并写入凭据、热启动服务 |
+| `GET /api/module-update/check` | 无 | `{update_available,current_version,current_version_code,release}` |
+| `POST /api/module-update/install` | 空 body（`method:'POST'`） | 成功 `200` 返回 `{installed:true,message,version_name,...}`；刷入或下载失败返回非 2xx（`502`）及 `{error,message,installed:false,downloaded_path,...}`（刷入失败时包含失败原因与可手动刷入 ZIP 路径） |
+| `POST /api/heartbeat` | 空 body（30 秒一次） | `204 No Content` |
+
+手机窄屏（360px 起）表单自动单列，保存栏悬浮在底部导航上方且「日志」页自动隐藏保存栏，最后一张卡片滚动到底也不会被遮挡。
+
+---
 
 ### 扫码导入后台配置
 

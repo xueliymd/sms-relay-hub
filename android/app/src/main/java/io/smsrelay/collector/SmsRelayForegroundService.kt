@@ -50,25 +50,44 @@ class SmsRelayForegroundService : Service() {
 
         if (!foregroundReady) {
             SmsRelayRuntime.serviceActive = false
+            RelayTileService.requestSync(this)
             notifyForegroundBlocked()
             stopSelf()
             return
         }
 
         SmsRelayRuntime.serviceActive = true
+        RelayTileService.requestSync(this)
         attachAppOverlayIfPossible()
-        // 指令下行复用既有 DeviceCommandPoller。前台服务存活时按 60 秒心跳领取，
+        runCatching { SmsInboxObserverController.ensureStarted(this) }
+        // 指令下行复用既有 DeviceCommandPoller。前台服务存活时按 20 秒心跳领取，
         // 避免设备长时间没有新短信时只能等 WorkManager 的 15 分钟兜底；
-        // DeviceCommandPoller 自带 30 秒防抖和重入保护，不会与短信上报冲突。
+        // DeviceCommandPoller 自带 15 秒防抖和重入保护，不会与短信上报冲突。
         commandPollExecutor.scheduleWithFixedDelay(
             { runCatching { DeviceCommandPoller.poll(this) } },
             COMMAND_POLL_INITIAL_DELAY_SECONDS,
             COMMAND_POLL_INTERVAL_SECONDS,
             TimeUnit.SECONDS,
         )
+        runCatching {
+            SmsRelayRuntime.config(this)?.let { RelayHttp.warmUpAsync(it.baseUrl) }
+        }
+        commandPollExecutor.scheduleWithFixedDelay(
+            {
+                runCatching { RelayHttp.keepWarmTick(this) }
+                runCatching { VoicePolicySync.refreshAsync(this) }
+            },
+            WARM_KEEP_ALIVE_INITIAL_DELAY_SECONDS,
+            WARM_KEEP_ALIVE_INTERVAL_SECONDS,
+            TimeUnit.SECONDS,
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!RelaySwitch.isEnabled(this)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             // The immediate in-memory path is started directly by the SMS receiver.
             // A service-triggered upload must drain the durable queue as well, otherwise
@@ -78,19 +97,26 @@ class SmsRelayForegroundService : Service() {
                 // 无障碍保活重申前台服务时补挂悬浮窗，
                 // 覆盖系统窗口崩溃后窗口被回收的情况。
                 attachAppOverlayIfPossible()
+                RelayHttp.keepWarmTick(this)
                 Unit
             }
-            else -> UploadScheduler.enqueue(this)
+            else -> {
+                // START_STICKY 系统拉回或普通启动：立即排空内存+DB队列，不必等 WorkManager 调度。
+                SmsRelayUploadRunner.trigger(this)
+            }
         }
         return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // 最近任务划掉：多数 ROM 直接杀进程而不走 START_STICKY 重启。
-        // 这里立即重新拉起前台服务；若本次拉起也被杀，
-        // 无障碍服务系统重连与周期看门狗会继续兜底。
-        runCatching {
-            BackgroundRuntime.start(this)
+        // stopWithTask=false + 立即拉起 + 延迟闹钟/WorkManager 三重恢复；
+        // 若用户已主动暂停转发，则尊重暂停不复活。
+        if (RelaySwitch.isEnabled(this)) {
+            KeepAliveRestartReceiver.scheduleRestart(this)
+            runCatching {
+                BackgroundRuntime.start(this)
+            }
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -98,7 +124,11 @@ class SmsRelayForegroundService : Service() {
     override fun onDestroy() {
         commandPollExecutor.shutdownNow()
         SmsRelayRuntime.serviceActive = false
+        RelayTileService.requestSync(this)
         KeepAliveOverlay.release(this, KeepAliveOverlay.APP_WINDOW_TYPE)
+        if (RelaySwitch.isEnabled(this) && SmsRelayRuntime.config(this) != null) {
+            KeepAliveRestartReceiver.scheduleRestart(this, delayMs = 2_500L)
+        }
         super.onDestroy()
     }
 
@@ -186,7 +216,9 @@ class SmsRelayForegroundService : Service() {
         const val ALERT_CHANNEL_ID = "relay_alerts"
         const val NOTIFICATION_ID = 2001
         const val BLOCKED_NOTIFICATION_ID = 2003
-        const val COMMAND_POLL_INITIAL_DELAY_SECONDS = 5L
-        const val COMMAND_POLL_INTERVAL_SECONDS = 60L
+        const val COMMAND_POLL_INITIAL_DELAY_SECONDS = 3L
+        const val COMMAND_POLL_INTERVAL_SECONDS = 20L
+        const val WARM_KEEP_ALIVE_INITIAL_DELAY_SECONDS = 30L
+        const val WARM_KEEP_ALIVE_INTERVAL_SECONDS = 60L
     }
 }

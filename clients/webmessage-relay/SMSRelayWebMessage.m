@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import <os/log.h>
 #import "SMSRelayWebMessageClient.h"
+#import "SMSRelayVoiceSync.h"
 
 // Resolve the installed Substrate-compatible hook API, including Chimera's
 // Substitute implementation. No jailbreak hook library is bundled here.
@@ -39,6 +40,7 @@ __attribute__((constructor)) static void SMSRelayInstallHook(void) {
             return;
         }
         hook(watcher, selector, (IMP)SMSRelayReceived, (IMP *)&SMSRelayOriginalReceived);
+        [[SMSRelayVoiceSync sharedSync] start];
         os_log_info(OS_LOG_DEFAULT, "SMSRelay: WebMessage relay hook installed");
     }
 }

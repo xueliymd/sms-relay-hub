@@ -22,8 +22,8 @@ android {
         applicationId = "io.smsrelay.manager"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.0.12"
+        versionCode = 18
+        versionName = "1.0.17"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -47,6 +47,8 @@ android {
                 storePassword = managerSigningStorePassword
                 keyAlias = managerSigningKeyAlias
                 keyPassword = managerSigningKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
     }

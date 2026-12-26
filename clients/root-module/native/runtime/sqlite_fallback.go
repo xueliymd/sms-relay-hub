@@ -49,12 +49,20 @@ func runSQLiteFallback(ctx context.Context, options readOptions, baseline provid
 	}
 	profilesLoaded := false
 	profiles := []simProfile(nil)
+	simRunner := contentProviderRunner{
+		executor:      execCommandExecutor{},
+		binary:        "/system/bin/content",
+		dumpsysBinary: "/system/bin/dumpsys",
+		userID:        options.userID,
+	}
 	loadProfiles := func(loadCtx context.Context) []simProfile {
 		if profilesLoaded {
 			return profiles
 		}
 		profilesLoaded = true
-		if raw, err := (execCommandExecutor{}).Run(loadCtx, "/system/bin/dumpsys", "isub"); err == nil {
+		if loaded, err := simRunner.ListSIMProfiles(loadCtx); err == nil && len(loaded) > 0 {
+			profiles = loaded
+		} else if raw, err := (execCommandExecutor{}).Run(loadCtx, "/system/bin/dumpsys", "isub"); err == nil {
 			profiles = parseDumpsysSubscriptionProfiles(raw)
 		}
 		return profiles
@@ -67,6 +75,9 @@ func runSQLiteFallback(ctx context.Context, options readOptions, baseline provid
 			return validationErr
 		}
 		cursorPath := sqliteCursorPath(options.stateDir, path)
+		if err := migrateLegacySQLiteCursor(options.stateDir, path, cursorPath); err != nil {
+			return err
+		}
 		err := scanSQLiteDatabaseWithProfileLoader(ctx, path, cursorPath, options.spoolDir, "new_only", baseline, loadProfiles)
 		if err == nil {
 			completed = true
@@ -155,29 +166,46 @@ func sqliteDatabaseDirectories(userID int) []string {
 
 func discoverSQLiteDatabases(userID int) []string {
 	paths := discoverSQLiteDatabasesInDirectories(sqliteDatabaseDirectories(userID))
+	return scoreAndFilterSQLiteDatabases(paths, func(path string) (sqliteDatabaseInfo, error) {
+		return validateSQLiteDatabase(context.Background(), path)
+	})
+}
+
+func scoreAndFilterSQLiteDatabases(paths []string, validate func(string) (sqliteDatabaseInfo, error)) []string {
 	type scoredPath struct {
 		path  string
 		maxID int64
 		index int
 	}
 	scored := make([]scoredPath, 0, len(paths))
+	hasPopulated := false
 	for index, path := range paths {
-		info, err := validateSQLiteDatabase(context.Background(), path)
+		info, err := validate(path)
 		if err != nil {
 			continue
 		}
+		if info.MaxID > 0 {
+			hasPopulated = true
+		}
 		scored = append(scored, scoredPath{path: path, maxID: info.MaxID, index: index})
 	}
-	sort.SliceStable(scored, func(left, right int) bool {
-		leftPopulated := scored[left].maxID > 0
-		rightPopulated := scored[right].maxID > 0
+	filtered := make([]scoredPath, 0, len(scored))
+	for _, item := range scored {
+		if hasPopulated && item.maxID == 0 {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	sort.SliceStable(filtered, func(left, right int) bool {
+		leftPopulated := filtered[left].maxID > 0
+		rightPopulated := filtered[right].maxID > 0
 		if leftPopulated != rightPopulated {
 			return leftPopulated
 		}
-		return scored[left].index < scored[right].index
+		return filtered[left].index < filtered[right].index
 	})
-	result := make([]string, 0, len(scored))
-	for _, item := range scored {
+	result := make([]string, 0, len(filtered))
+	for _, item := range filtered {
 		result = append(result, item.path)
 	}
 	return result
@@ -271,6 +299,18 @@ func scanSQLiteDatabaseWithProfileLoader(ctx context.Context, databasePath, curs
 				}
 				return writeCursor(cursorPath, maxID)
 			}
+			// Guard against bulk-replaying stale history when provider.cursor is
+			// far behind (e.g. after switching ROM DB path or long downtime).
+			const maxBootstrapReplaySpanMillis = 10 * 60 * 1000
+			const maxBootstrapReplayRows = 20
+			latestRowMillis := rows[len(rows)-1].dateMillis
+			if len(rows) > maxBootstrapReplayRows || latestRowMillis-baseline.ReceivedAtMillis > maxBootstrapReplaySpanMillis {
+				maxID, maxErr := querySQLiteMaxID(ctx, database, schema)
+				if maxErr != nil {
+					return maxErr
+				}
+				return writeCursor(cursorPath, maxID)
+			}
 			profiles := loadProfiles(ctx)
 			for _, row := range rows {
 				if err := writeSpoolEvent(spoolDir, sqliteRowEvent(row, profiles)); err != nil {
@@ -282,14 +322,11 @@ func scanSQLiteDatabaseWithProfileLoader(ctx context.Context, databasePath, curs
 			}
 			return nil
 		}
-		rows, err := querySQLiteRows(ctx, database, schema, 0, false)
+		maxID, err := querySQLiteMaxID(ctx, database, schema)
 		if err != nil {
 			return err
 		}
-		if len(rows) == 0 {
-			return writeCursor(cursorPath, 0)
-		}
-		return writeCursor(cursorPath, rows[len(rows)-1].id)
+		return writeCursor(cursorPath, maxID)
 	}
 	maxID, err := querySQLiteMaxID(ctx, database, schema)
 	if err != nil {
@@ -333,8 +370,37 @@ func openSQLiteReadOnly(databasePath string) (*sql.DB, error) {
 }
 
 func sqliteCursorPath(stateDir, databasePath string) string {
+	digest := sha256.Sum256([]byte(normalizeSQLiteDatabasePath(databasePath)))
+	return filepath.Join(stateDir, fmt.Sprintf("sqlite-%x.cursor", digest[:8]))
+}
+
+func sqliteLegacyCursorPath(stateDir, databasePath string) string {
 	digest := sha256.Sum256([]byte(databasePath))
 	return filepath.Join(stateDir, fmt.Sprintf("sqlite-%x.cursor", digest[:8]))
+}
+
+func normalizeSQLiteDatabasePath(databasePath string) string {
+	if resolved, err := filepath.EvalSymlinks(databasePath); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(databasePath)
+}
+
+func migrateLegacySQLiteCursor(stateDir, databasePath, cursorPath string) error {
+	legacyPath := sqliteLegacyCursorPath(stateDir, databasePath)
+	if legacyPath == cursorPath {
+		return nil
+	}
+	if _, err := os.Stat(cursorPath); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	legacyCursor, err := readCursor(legacyPath)
+	if err != nil {
+		return nil
+	}
+	return writeCursor(cursorPath, legacyCursor)
 }
 
 func querySQLiteMaxID(ctx context.Context, database *sql.DB, schema sqliteSchema) (int64, error) {

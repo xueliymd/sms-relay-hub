@@ -1,0 +1,257 @@
+package io.smsrelay.collector
+
+import android.app.Notification
+import android.Manifest
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.SystemClock
+import android.provider.Telephony
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import androidx.core.content.ContextCompat
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * Optional RCS / 5G-message / network-SMS fallback using message-app notifications.
+ *
+ * Only processes packages dynamically resolved as messaging apps (never WeChat/banks even if
+ * they hold RECEIVE_SMS). Waits [RcsMessageCore.NOTIFICATION_SETTLE_DELAY_MS] before acting and
+ * cross-checks the SMS inbox so ordinary SMS (exact sender, sub_id, full body) wins via broadcast,
+ * while true RCS messages — which never emit SMS_RECEIVED — are still forwarded from notifications.
+ */
+class RcsNotificationListenerService : NotificationListenerService() {
+    private val settleExecutor = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "rcs-notif-settle").apply { isDaemon = true }
+    }
+    private val freshnessGuard = RcsMessageCore.NotificationFreshnessGuard()
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        freshnessGuard.markConnected(System.currentTimeMillis())
+        listenerConnected = true
+    }
+
+    override fun onListenerDisconnected() {
+        listenerConnected = false
+        super.onListenerDisconnected()
+        if (RcsFallbackSettings.isNotifEnabled(this)) {
+            runCatching {
+                requestRebind(ComponentName(this, RcsNotificationListenerService::class.java))
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        listenerConnected = false
+        runCatching { settleExecutor.shutdownNow() }
+        super.onDestroy()
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        try {
+            handlePosted(sbn ?: return)
+        } catch (_: Exception) {
+            // Never let an exception escape a listener callback: Android unbinds crashing listeners.
+        }
+    }
+
+    private fun handlePosted(sbn: StatusBarNotification) {
+        val appContext = applicationContext
+        if (!RcsFallbackSettings.isNotifEnabled(appContext)) return
+        if (sbn.packageName == packageName) return
+        // Skip work profile / dual-app user notifications to avoid cross-profile surprises.
+        if (sbn.userId != 0) return
+        val notification = sbn.notification ?: return
+        val extras = notification.extras
+        val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0 ||
+            extras.getBoolean("android.isGroupSummary", false)
+        if (
+            RcsMessageCore.shouldSkipNotification(
+                category = notification.category,
+                isOngoing = sbn.isOngoing || (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0,
+                isGroupSummary = isGroupSummary,
+                isClearable = sbn.isClearable,
+                hasForegroundServiceFlag = (notification.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0,
+            )
+        ) {
+            return
+        }
+        val allowedPackages = RcsEnvironmentProbe.messagingPackages(appContext)
+        if (sbn.packageName !in allowedPackages) return
+
+        val nowMs = System.currentTimeMillis()
+        val extracted = RcsNotificationParser.extract(notification)
+        val fresh = freshnessGuard.selectFresh(
+            key = sbn.key.orEmpty(),
+            postTimeMs = sbn.postTime,
+            nowMs = nowMs,
+            candidates = extracted.candidates,
+            fallbackTitle = extracted.fallbackTitle,
+            fallbackBodies = extracted.fallbackBodies,
+        )
+        if (fresh.skippedPreexisting) RcsFallbackSettings.recordHistorySkipped(appContext)
+        if (fresh.sawFreshRedacted) RcsFallbackSettings.recordRedactedSkipped(appContext)
+        if (fresh.messages.isEmpty()) return
+
+        val hintSubId = readSubscriptionHint(notification)
+        val hintSlot = readSlotHint(notification)
+        for ((sender, body) in fresh.messages) {
+            try {
+                settleExecutor.schedule(
+                    { runCatching { deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot) } },
+                    RcsMessageCore.NOTIFICATION_SETTLE_DELAY_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+            } catch (_: RuntimeException) {
+                // Executor may be shutting down on service destroy; drop safely.
+            }
+        }
+    }
+
+    private fun deliverAfterSettle(
+        appContext: Context,
+        sender: String,
+        body: String,
+        subId: Int?,
+        slotHint: Int?,
+    ) {
+        if (!RcsFallbackSettings.isNotifEnabled(appContext)) return
+        if (!RcsEnvironmentProbe.isNotificationAccessGranted(appContext)) return
+        if (RcsMessageCore.isRedactedOrMasked(body)) {
+            RcsFallbackSettings.recordRedactedSkipped(appContext)
+            return
+        }
+        if (SmsRelayRuntime.config(appContext) == null) {
+            SmsRelayStatusStore(appContext).record("失败：尚未配置设备")
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        if (isAlreadyInSmsInbox(appContext, body, nowMs)) {
+            // Ordinary SMS already written to Telephony inbox: let broadcast/observer upload it
+            // with exact sub_id, phone-number sender and full untruncated body.
+            SmsCrossChannelDeduplicator.checkAndMark(appContext, sender, body, nowMs)
+            RcsFallbackSettings.recordDedupSkipped(appContext)
+            return
+        }
+        if (SmsCrossChannelDeduplicator.checkAndMark(appContext, sender, body, nowMs)) {
+            RcsFallbackSettings.recordDedupSkipped(appContext)
+            return
+        }
+
+        val effectiveSubId = resolveSafeSubscriptionId(appContext, subId, slotHint)
+        val snapshot = runCatching {
+            SmsRelayRuntime.captureSubscription(appContext, slotHint, effectiveSubId)
+        }.getOrNull()
+        val payload = SmsRelayPayload.fromRcsNotification(
+            sender = sender,
+            body = body,
+            capturedAtMillis = nowMs,
+            simSlot = snapshot?.slotIndex,
+            subscriptionSnapshot = snapshot,
+            collectorInstanceId = CollectorIdentityStore(appContext).getOrCreate(),
+            collectorMode = "android_app",
+        )
+        val repository = SmsRelayRuntime.repository(appContext)
+        val persistFuture = dbExecutor.submit(Callable { repository.enqueue(payload) })
+        RcsFallbackSettings.recordForwarded(appContext, "notif")
+        if (!RelaySwitch.isEnabled(appContext)) {
+            SmsRelayStatusStore(appContext).record("5G/RCS 兜底已加入本地队列（转发已暂停）")
+            return
+        }
+        ImmediateUploadPayloadStore.offer(
+            payload,
+            SystemClock.elapsedRealtimeNanos(),
+            persistFuture,
+        )
+        SmsRelayUploadRunner.triggerImmediate(appContext)
+    }
+
+    private fun resolveSafeSubscriptionId(appContext: Context, subId: Int?, slotHint: Int?): Int? {
+        if (subId != null && subId >= 0) return subId
+        val hasPhoneState = ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_PHONE_STATE) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasPhoneState) return null
+        return runCatching {
+            val sm = appContext.getSystemService(android.telephony.SubscriptionManager::class.java)
+            val active = sm?.activeSubscriptionInfoList
+            if (slotHint != null && slotHint >= 0) {
+                active?.firstOrNull { it.simSlotIndex == slotHint }?.subscriptionId
+            } else if (active != null && active.size == 1) {
+                // Only single-SIM fallback; on dual-SIM phones guessing a default SIM could attach
+                // SIM2's code to SIM1's phone number and mislead phone-scoped OTP scripts.
+                active[0].subscriptionId
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun isAlreadyInSmsInbox(appContext: Context, body: String, nowMs: Long): Boolean {
+        val hasRead = ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_SMS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasRead) return false
+        if (RcsMessageCore.normalizeBody(body).isEmpty()) return false
+        return runCatching {
+            val cursor = appContext.contentResolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI,
+                arrayOf("body", "date"),
+                "date >= ?",
+                arrayOf((nowMs - 60_000L).toString()),
+                "date DESC LIMIT 25",
+            ) ?: return false
+            cursor.use { c ->
+                val bodyIdx = c.getColumnIndex("body")
+                if (bodyIdx < 0) return false
+                while (c.moveToNext()) {
+                    if (c.isNull(bodyIdx)) continue
+                    if (RcsMessageCore.bodiesRepresentSameMessage(c.getString(bodyIdx), body)) return true
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    private fun readSubscriptionHint(notification: Notification): Int? {
+        val extras = notification.extras ?: return null
+        for (key in listOf("sub_id", "subscription_id", "android.subscriptionId", "android.telephony.extra.SUBSCRIPTION_ID")) {
+            val value = runCatching { extras.get(key) as? Number }.getOrNull()?.toInt()
+            if (value != null && value >= 0) return value
+        }
+        for (key in extras.keySet()) {
+            val lower = key.lowercase()
+            if (("sub_id" in lower || "subscription" in lower || "sim_id" in lower) && "slot" !in lower) {
+                val value = runCatching { extras.get(key) as? Number }.getOrNull()?.toInt()
+                if (value != null && value >= 0) return value
+            }
+        }
+        return null
+    }
+
+    private fun readSlotHint(notification: Notification): Int? {
+        val extras = notification.extras ?: return null
+        for (key in listOf("slot", "slot_index", "android.telephony.extra.SLOT_INDEX")) {
+            val value = runCatching { extras.get(key) as? Number }.getOrNull()?.toInt()
+            if (value != null && value >= 0) return value
+        }
+        for (key in extras.keySet()) {
+            if ("slot" in key.lowercase()) {
+                val value = runCatching { extras.get(key) as? Number }.getOrNull()?.toInt()
+                if (value != null && value >= 0) return value
+            }
+        }
+        return null
+    }
+
+    companion object {
+        @Volatile
+        var listenerConnected: Boolean = false
+            private set
+
+        private val dbExecutor = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "rcs-notif-db").apply { isDaemon = true }
+        }
+    }
+}
