@@ -351,6 +351,14 @@ func scanSQLiteDatabaseWithProfileLoader(ctx context.Context, databasePath, curs
 	if maxID < cursor {
 		return writeCursor(cursorPath, maxID)
 	}
+	// Stale-history guard: if the cursor drifted far behind the newest row (for
+	// example after a SIM/DB restore or manual cursor loss), never bulk-enqueue
+	// hundreds of old messages into spool. Only advance the cursor and wait for
+	// genuinely new SMS events. Steady-state deltas are normally 1-5 rows.
+	const maxSteadyStateGapRows = 200
+	if maxID-cursor > maxSteadyStateGapRows {
+		return writeCursor(cursorPath, maxID)
+	}
 	rows, err := querySQLiteRows(ctx, database, schema, cursor, true)
 	if err != nil {
 		return err

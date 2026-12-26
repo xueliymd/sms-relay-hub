@@ -232,7 +232,7 @@ for d in /proc/[0-9]*; do
   [ "$pid" = "$$" ] && continue
   cmd=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null || true)
   case "$cmd" in
-    *sh\ ` + serviceDir + `/service.sh*) kill -TERM "$pid" 2>/dev/null || true ;;
+    *sh\ ` + serviceDir + `/service.sh*|*sms-relay-runtime\ daemon*) kill -TERM "$pid" 2>/dev/null || true ;;
   esac
 done`
 	_, _ = opts.Runner(ctx, "sh", "-c", sweepScript)

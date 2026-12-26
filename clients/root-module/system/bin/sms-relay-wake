@@ -8,12 +8,9 @@ RUN_DIR=$STATE_DIR/run
 mkdir -p "$RUN_DIR" >/dev/null 2>&1 || exit 1
 : > "$RUN_DIR/telephony.changed" || exit 1
 chmod 600 "$RUN_DIR/telephony.changed" >/dev/null 2>&1 || exit 1
-# Hold a short kernel wake lock (15s auto-expire) so incoming SMS processing
-# keeps CPU + network active after the screen turns off, even while the worker
-# is sleeping between polls. Expires automatically if nothing is pending.
-if [ -w /sys/power/wake_lock ]; then
-    printf 'sms-relay-sms:15000' > /sys/power/wake_lock 2>/dev/null || true
-fi
+# NOTE: never write "name:timeout" to /sys/power/wake_lock. The kernel treats the
+# whole string as a permanent lock name and never auto-expires it, which breaks
+# Wi-Fi/network suspend and triggers recurring system Wi-Fi validation alerts.
 worker_pid=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
 case "$worker_pid" in
     ''|*[!0-9]*) ;;

@@ -511,6 +511,8 @@ func scanAndUploadVoiceRecordingsWithPolicy(
 	if !policy.Enabled || policy.Mode == "off" {
 		return 0
 	}
+	voiceUploadMu.Lock()
+	defer voiceUploadMu.Unlock()
 	statePath := filepath.Join(stateDir, "voice-uploaded.json")
 	state := loadVoiceUploadState(statePath)
 	uploadedCount := 0

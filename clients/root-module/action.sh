@@ -47,7 +47,7 @@ write_disabled_marker() {
     worker_pid_value=$(cat "$RUN_DIR/worker.pid" 2>/dev/null || true)
     case "$worker_pid_value" in
         ''|*[!0-9]*) ;;
-        *) kill -USR1 "$worker_pid_value" >/dev/null 2>&1 || true ;;
+        *) kill -TERM "$worker_pid_value" >/dev/null 2>&1 || true; kill -USR1 "$worker_pid_value" >/dev/null 2>&1 || true ;;
     esac
 }
 
@@ -165,7 +165,11 @@ start_worker() {
     rm -f "$WORKER_PID_PATH" >/dev/null 2>&1 || true
     rm -f "$DISABLED_MARKER" >/dev/null 2>&1 || fail "state_unavailable"
     [ -f "$SERVICE_PATH" ] || fail "service_unavailable"
-    sh "$SERVICE_PATH" >/dev/null 2>&1 &
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh "$SERVICE_PATH" </dev/null >/dev/null 2>&1 &
+    else
+        sh "$SERVICE_PATH" </dev/null >/dev/null 2>&1 &
+    fi
     wait_count=0
     while [ "$wait_count" -lt 5 ]; do
         if worker_is_running; then

@@ -58,7 +58,7 @@ KernelSU 和 Magisk 的流程也是“模块 -> 从存储安装 -> 选择 ZIP ->
 
 | 文件 | 用途 |
 | --- | --- |
-| `service.sh` | 开机启动扫描和上传服务 |
+| `service.sh` | Magisk/KernelSU 开机薄启动入口（`exec` 拉起纯 Go daemon，无 Shell 循环） |
 | `action.sh` | Root 管理器 Action：打开本地控制台、状态/停止/恢复、目录路径与菜单 |
 | `system/bin/sms-relay-runtime` | 原生短信读取、游标、SIM 元数据和 HMAC 工具 |
 | `system/bin/sms-relay-upload` | 读取 spool、签名并上传到后端 |
@@ -66,7 +66,16 @@ KernelSU 和 Magisk 的流程也是“模块 -> 从存储安装 -> 选择 ZIP ->
 | `system/bin/sms-relay-watch` | 使用系统 `inotifyd` 监听 Telephony 数据库目录与 WAL/SHM 变化 |
 | `config.example.json` | 配置示例，不含真实密钥 |
 
-包内只有运行时二进制和 Shell 脚本，没有 APK、DEX 或第三方短信读取程序。
+包内只有运行时二进制和少量入口脚本，没有 APK、DEX 或第三方短信读取程序。
+
+### 0.4.0 纯 Go 常驻守护进程架构（替代 Shell 轮询循环）
+
+- **单进程常驻**：`service.sh` 只有十余行，通过 `exec sms-relay-runtime daemon` 直接替换为 Go 进程；监控、读库、签名、HTTP Keep-Alive 上传、远程指令和语音同步全部在同一个 Go 进程内完成，不再有 `busybox sh` / `inotifyd` / `curl` 子进程反复拉起。
+- **内核 inotify 直监听**：Go 原生 `inotify` 监听 `mmssms.db` / `mmssms.db-wal` 所在目录，空闲时阻塞在 `poll`/定时器上；事件到达后合并 120ms 写入突发立即读库上报。`sms-relay-wake` 仍可通过 `SIGUSR1` 立即唤醒，10 分钟兜底唤醒一次防极端漏事件。
+- **转发优先级最高**：每轮先执行增量读取 + `spool` 队列 FIFO 上传（复用 HTTP 长连接，失败保留队列重试，`409`/`422` 移入 quarantine），**完成后**才运行远程指令（20 秒间隔）与语音同步（5 分钟间隔），避免脚本取码/语音轮询拖慢短信上报。
+- **绝不写内核锁**：Go 代码与唤醒脚本均不写 `/sys/power/wake_lock`（内核不支持 `name:timeout` 语法，会把整串当永久锁名导致永不释放），也不会自动注册新设备或批量补发历史短信（游标落后最新超过 200 行直接对齐到最新，只发新短信）。
+- **单实例锁与平滑停机**：Go 内 `flock` 持有 `/data/adb/sms-relay.worker.lock` 并写 `run/worker.pid`，`action.sh stop` 发送 `SIGTERM` 后等待进程释放锁退出才返回成功；热更新清理逻辑同时匹配旧 `sh .../service.sh` 与新 `sms-relay-runtime daemon` 进程。
+- **单元测试**：守护进程选项解析、HTTP 签名头、200 删除队列 / 409·422 隔离 / 500 保留重试与停用退出由 `native/runtime/daemon_test.go` 覆盖。
 
 ## 配置一台设备
 
@@ -194,7 +203,7 @@ http://127.0.0.1:35000/
 关于远程指令、语音和 SIM/日志的边界说明：
 
 - 远程指令：Root 模块现有远程指令能力是「查询电量 / 查询最近短信 / 触发立即上传」的授权开关（`allow_query_battery`、`allow_query_recent_sms`、`allow_trigger_upload`），全部保留在「高级」页；模块由 worker 轮询后台指令，不新增本机 HTTP 指令接口。
-- 语音接听/识别：Root 模块本身不接管通话接听（接听能力属于 Android App），Root 侧在 `service.sh` 的指令轮询周期（默认 20 秒，可用 `command_poll_interval_seconds` 配置）执行 `voice-sync`：当后台语音策略启用（`enabled=true` 且 `mode != off`）、模块已启用转发时，扫描 BCR 与系统通话录音目录；窗口模式收取窗口期及窗口刚结束宽限期内的录音，`always`/`hybrid` 在窗口外按号码前缀与未知来电规则收取近期录音。因此「高级」页展示真实工作机制说明，不伪造本地接听开关。
+- 语音接听/识别：自 0.4.0 起 Root 常驻 Go daemon 在独立协程内支持**来电自动接听**（`KEYCODE_HEADSETHOOK`）与**到时自动挂断**（`KEYCODE_ENDCALL`），策略开启期间自动启用 MIUI 通话录音并在挂断后立即上传；同时保留周期 `voice-sync` 兜底扫描：当后台语音策略启用（`enabled=true` 且 `mode != off`）、模块已启用转发时，扫描 BCR 与系统通话录音目录；窗口模式收取窗口期及窗口刚结束宽限期内的录音，`always`/`hybrid` 在窗口外按号码前缀与未知来电规则收取近期录音。因此「高级」页展示真实工作机制说明，不伪造本地接听开关。
 - SIM 卡槽：Root 模块按 `sub_id -> subscription_id -> simSlotIndex` 自动识别双卡并随上报加密携带（无本地手动 SIM 映射配置项），本机双卡识别不需要额外配置。
 - 日志：模块为保护隐私把 worker 标准输出丢弃、不落盘短信正文/手机号日志，也没有读取日志文件的 HTTP 接口。「日志」页基于现有 `/api/status` 与浏览器内操作记录提供脱敏快照、会话事件流、复制/导出与清空；「清空日志」绝不清空待上传队列。
 

@@ -861,6 +861,16 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("ready")
+	case "daemon":
+		options, err := parseDaemonOptions(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "usage_invalid")
+			os.Exit(2)
+		}
+		if err := runDaemon(context.Background(), options); err != nil {
+			fmt.Fprintln(os.Stderr, "daemon_failed")
+			os.Exit(1)
+		}
 	case "read":
 		options, err := parseReadOptions(os.Args[2:])
 		if err != nil {

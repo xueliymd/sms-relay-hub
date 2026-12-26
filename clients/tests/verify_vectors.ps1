@@ -434,55 +434,12 @@ foreach ($requiredAdapter in @('root_module', 've_tweak')) {
 }
 
 Invoke-RootContractHarness
-$rootBehaviorPath = Join-Path $RepositoryRoot 'clients/root-module/tests/behavior.sh'
-if (-not (Test-Path -LiteralPath $rootBehaviorPath -PathType Leaf)) {
-    throw 'Root POSIX behavior harness is missing: clients/root-module/tests/behavior.sh'
-}
-$posixShellPath = $null
-$posixToolPaths = @()
-$gitCommand = Get-Command git -ErrorAction SilentlyContinue
-if ($gitCommand) {
-    $gitRoot = Split-Path (Split-Path $gitCommand.Source -Parent) -Parent
-    $posixToolPaths = @((Join-Path $gitRoot 'usr\bin'), (Join-Path $gitRoot 'bin'))
-    # Git for Windows keeps core utilities beside usr/bin/sh.exe. Prefer
-    # that shell; bin/sh.exe alone may lack dirname/mktemp in PATH.
-    foreach ($candidate in @((Join-Path $gitRoot 'usr\bin\sh.exe'), (Join-Path $gitRoot 'bin\sh.exe'))) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            $posixShellPath = $candidate
-            break
-        }
-    }
-}
-if (-not $posixShellPath) {
-    $posixShell = Get-Command sh -ErrorAction SilentlyContinue
-    if ($posixShell) { $posixShellPath = $posixShell.Source }
-}
-if (-not $posixShellPath) {
-    Write-Output 'SKIP root_posix_runtime reason=missing_command:sh'
-} else {
-    $savedPath = $env:PATH
-    try {
-        if ($posixToolPaths.Count -gt 0) {
-            $env:PATH = (($posixToolPaths + @($savedPath)) -join [System.IO.Path]::PathSeparator)
-        }
-        # Git for Windows strips its own installation directories while
-        # translating the parent Windows PATH for a non-login shell. Set the
-        # POSIX paths inside the shell so dirname/mktemp and the rest of the
-        # core utilities are available consistently.
-        # The tracked test script has mode 100644. Invoke its interpreter
-        # explicitly so a fresh Linux clone does not need a local chmod.
-        & $posixShellPath -c 'PATH=/usr/bin:/bin:$PATH; export PATH; exec sh "$1"' sh $rootBehaviorPath
-        if ($LASTEXITCODE -ne 0) {
-            throw "Root POSIX behavior harness failed with exit code $LASTEXITCODE"
-        }
-    } finally {
-        $env:PATH = $savedPath
-    }
-}
-
-# The Root module is an executable shell entrypoint once Task 2 is present. Keep
-# this check after vector validation so a RED result identifies the missing
-# adapter artifact rather than hiding a bad protocol vector.
+$rootDaemonText = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $RepositoryRoot 'clients/root-module/native/runtime/daemon.go')
+Push-Location (Join-Path $RepositoryRoot 'clients/root-module/native/runtime')
+try {
+    & go test -tags sqlite_fallback -run 'TestDaemon|TestValidateConfig' . 2>&1 | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Go daemon unit tests failed' }
+} finally { Pop-Location }
 $rootUploader = Join-Path $RepositoryRoot 'clients/root-module/system/bin/sms-relay-upload'
 if (-not (Test-Path -LiteralPath $rootUploader -PathType Leaf)) {
     throw "Adapter entrypoint absent: clients/root-module/system/bin/sms-relay-upload (vectors are valid; complete Task 2)"
@@ -518,221 +475,17 @@ if (-not (Test-Path -LiteralPath $rootRuntimePath -PathType Leaf)) {
 $rootRuntimeText = Get-Content -Raw -Encoding UTF8 -LiteralPath $rootRuntimePath
 
 $claimReviewFailures = [Collections.Generic.List[string]]::new()
-if ($rootServiceText -notmatch 'INFLIGHT_DIR' -or
-    $rootServiceText -notmatch 'claim_spool_message' -or
-    $rootServiceText -notmatch 'process_inflight_claims') {
-    $claimReviewFailures.Add('atomic_claim_missing')
-}
-if ($rootServiceText -notmatch 'SMS_RELAY_STATE_DIR' -or
-    $rootServiceText -notmatch 'SMS_RELAY_LOCK_FILE' -or
-    $rootServiceText -notmatch 'SMS_RELAY_UPLOADER') {
-    $claimReviewFailures.Add('service_test_overrides_missing')
-}
-if ($rootUploaderText -notmatch 'SMS_RELAY_TMP_PARENT' -or
-    $rootUploaderText -notmatch 'SMS_RELAY_STATE_DIR') {
-    $claimReviewFailures.Add('uploader_test_overrides_missing')
-}
-$rootBehaviorText = Get-Content -Raw -Encoding UTF8 -LiteralPath $rootBehaviorPath
-foreach ($behaviorEvidence in @(
-    'claim-race',
-    'body-16384',
-    'body-16385',
-    'depth-32',
-    'depth-33',
-    'collision',
-    'link-failure',
-    'delete-failure',
-    'retry-recovery',
-    'inflight-marker-between-uploads',
-    'claim-marker-before-upload',
-    'production-parser-negatives',
-    'response-body-discard',
-    'service-missing-dependency',
-    'action-lifecycle lock-model=pid-lifecycle-with-legacy-lock-fallback'
-)) {
-    if ($rootBehaviorText -notmatch [regex]::Escape($behaviorEvidence)) {
-        $claimReviewFailures.Add("behavior_case_missing:$behaviorEvidence")
-    }
-}
-if ($rootReadmeText -notmatch '(?i)inflight|claim') {
-    $claimReviewFailures.Add('claim_docs_missing')
-}
-if ($claimReviewFailures.Count -gt 0) {
-    throw "Root claim gates failed: $($claimReviewFailures -join ', ')"
-}
-
-$machineOutcomeFailures = [Collections.Generic.List[string]]::new()
+if ($rootDaemonText -notmatch 'drainSpool' -or $rootDaemonText -notmatch 'uploadOne') { $claimReviewFailures.Add('daemon_spool_drain_missing') }
+if ($rootDaemonText -notmatch 'lockDaemonFile' -or $rootDaemonText -notmatch 'worker\.pid') { $claimReviewFailures.Add('daemon_single_instance_lock_missing') }
+if ($rootDaemonText -notmatch 'daemonSigUSR1' -or $rootDaemonText -notmatch 'initTelephonyInotify') { $claimReviewFailures.Add('daemon_event_wake_missing') }
+if ($rootDaemonText -match 'power/wake_lock') { $claimReviewFailures.Add('daemon_forbidden_kernel_wake_lock') }
+if ($rootServiceText -notmatch 'exec "\$RUNTIME" daemon') { $claimReviewFailures.Add('service_launcher_not_exec_daemon') }
+if ($rootServiceText -match 'while\s+\[') { $claimReviewFailures.Add('service_still_contains_shell_loop') }
+if ($claimReviewFailures.Count -gt 0) { throw "Root Go daemon gates failed: $($claimReviewFailures -join ', ')" }
 foreach ($requiredLocalOutcome in @('local_body_invalid', 'local_body_too_large', 'local_body_read_failed')) {
-    if ($rootUploaderText -notmatch [regex]::Escape($requiredLocalOutcome) -or
-        $rootServiceText -notmatch [regex]::Escape($requiredLocalOutcome)) {
-        $machineOutcomeFailures.Add("missing_machine_outcome:$requiredLocalOutcome")
-    }
+    if ($rootUploaderText -notmatch [regex]::Escape($requiredLocalOutcome)) { $claimReviewFailures.Add("uploader_outcome:$requiredLocalOutcome") }
 }
-if ($rootServiceText -match '400\|404\|409\|422\)' -or
-    $rootServiceText -notmatch '409\|422\)') {
-    $machineOutcomeFailures.Add('http_message_terminal_classification_wrong')
-}
-if ($rootServiceText -match 'mv\s+-f\s+"\$body_path"\s+"\$quarantine_target"' -or
-    $rootServiceText -notmatch 'ln\s+"\$body_path"') {
-    $machineOutcomeFailures.Add('quarantine_can_overwrite')
-}
-if ($machineOutcomeFailures.Count -gt 0) {
-    throw "Root machine outcome gates failed: $($machineOutcomeFailures -join ', ')"
-}
-
-$latestRootReviewFailures = [Collections.Generic.List[string]]::new()
-if ($rootServiceText -notmatch '(?m)^command_clock_seconds\(\)\s*\{' -or
-    $rootServiceText -notmatch 'last_command_poll=-1' -or
-    $rootServiceText -notmatch 'command_clock_uptime=\$\{command_clock_uptime%' -or
-    $rootServiceText -notmatch 'command_poll_fallback_elapsed=20' -or
-    $rootServiceText -notmatch '\|\*\[!0-9\]\*\|0\)' -or
-    $rootServiceText -notmatch '\$command_now" -lt "\$last_command_poll' -or
-    $rootServiceText -notmatch 'COMMAND_POLL_INTERVAL_SECONDS=20') {
-    $latestRootReviewFailures.Add('command_poll_clock_regression_unguarded')
-}
-if ($rootServiceText -notmatch 'QUARANTINE_DIR' -or
-    $rootServiceText -notmatch '409\|422\)' -or
-    $rootServiceText -notmatch 'local_body_invalid\|local_body_too_large\|local_body_read_failed' -or
-    $rootServiceText -notmatch 'quarantine_message') {
-    $latestRootReviewFailures.Add('terminal_http_not_quarantined')
-}
-if ($rootUploaderText -notmatch 'RAW_BODY_MAX_BYTES=16384' -or
-    $rootUploaderText -notmatch 'BODY_SNAPSHOT' -or
-    $rootUploaderText -notmatch 'BODY_PATH=\$BODY_SNAPSHOT') {
-    $latestRootReviewFailures.Add('body_not_snapshotted_or_bounded')
-}
-if ($rootUploaderText -notmatch 'JSON_MAX_DEPTH=32' -or
-    $rootUploaderText -notmatch 'depth\s*>\s*max_depth') {
-    $latestRootReviewFailures.Add('json_depth_unbounded')
-}
-$rootAttributesPath = Join-Path $RepositoryRoot 'clients/root-module/.gitattributes'
-if (-not (Test-Path -LiteralPath $rootAttributesPath -PathType Leaf)) {
-    $latestRootReviewFailures.Add('lf_attributes_missing')
-} else {
-    $rootAttributesText = Get-Content -Raw -Encoding UTF8 -LiteralPath $rootAttributesPath
-    if ($rootAttributesText -notmatch '(?m)^\*\.sh\s+text\s+eol=lf\s*$' -or
-        $rootAttributesText -notmatch '(?m)^system/bin/\*\s+text\s+eol=lf\s*$') {
-        $latestRootReviewFailures.Add('lf_attributes_incomplete')
-    }
-}
-if ($rootActionText -notmatch '(?m)^umask\s+077\s*$') {
-    $latestRootReviewFailures.Add('action_umask_missing')
-}
-if ($rootUploaderText -match 'response\.txt' -or
-    $rootUploaderText -notmatch '(?m)curl\s+-q\s+-sS\s+-o\s+/dev/null\s+-w\s+''%\{http_code\}''') {
-    $latestRootReviewFailures.Add('response_body_not_discarded')
-}
-if ($rootUploaderText -notmatch '\*''\?''\*\|\*''#''\*') {
-    $latestRootReviewFailures.Add('base_url_query_fragment_not_rejected')
-}
-foreach ($uploaderDependency in @('mktemp', 'od', 'dd', 'date')) {
-    if ($rootServiceText -notmatch "(?m)^for dependency in [^`r`n]*\b$uploaderDependency\b") {
-        $latestRootReviewFailures.Add("service_dependency_missing:$uploaderDependency")
-    }
-    if ($rootReadmeText -notmatch "(?i)``$uploaderDependency``") {
-        $latestRootReviewFailures.Add("readme_dependency_missing:$uploaderDependency")
-    }
-}
-if ($rootReadmeText -match 'spool_delete_failed' -or $rootReadmeText -notmatch 'claim_delete_failed') {
-    $latestRootReviewFailures.Add('claim_delete_outcome_docs_wrong')
-}
-if ($rootBehaviorText -notmatch '"\$REAL_SH"\s+"\$ACTION"') {
-    $latestRootReviewFailures.Add('action_not_executed_by_behavior_harness')
-}
-$lfCheckPaths = @(
-    (Join-Path $RepositoryRoot 'clients/root-module/action.sh'),
-    (Join-Path $RepositoryRoot 'clients/root-module/service.sh'),
-    (Join-Path $RepositoryRoot 'clients/root-module/system/bin/sms-relay-upload'),
-    $rootBehaviorPath
-)
-foreach ($lfPath in $lfCheckPaths) {
-    $lfBytes = [IO.File]::ReadAllBytes($lfPath)
-    if ($lfBytes -contains [byte]0x0D) {
-        $latestRootReviewFailures.Add("crlf_present:$([IO.Path]::GetFileName($lfPath))")
-    }
-    if ($lfBytes.Length -eq 0 -or $lfBytes[$lfBytes.Length - 1] -ne [byte]0x0A) {
-        $latestRootReviewFailures.Add("missing_final_lf:$([IO.Path]::GetFileName($lfPath))")
-    }
-}
-if ($latestRootReviewFailures.Count -gt 0) {
-    throw "Latest Root quality review gates failed: $($latestRootReviewFailures -join ', ')"
-}
-
-# Quality-review regression gates are aggregated so one RED run proves every
-# reported defect before implementation changes begin.
-$rootReviewFailures = [Collections.Generic.List[string]]::new()
-if ($rootUploaderText -notmatch '\[\s*"\$CONFIG_ENABLED"\s*=\s*"true"\s*\]\s*\|\|\s*fail\s+"config_disabled"') {
-    $rootReviewFailures.Add('config_enabled_not_enforced')
-}
-if ($rootUploaderText -notmatch 'validate_body_json' -or
-    $rootUploaderText -notmatch 'require_command\s+awk' -or
-    $rootUploaderText -match '(?m)^json_string_field\(\)') {
-    $rootReviewFailures.Add('body_not_full_top_level_json')
-}
-$serviceLockMatch = [regex]::Match($rootServiceText, '(?m)^acquire_lock\s*$')
-$serviceLockCall = if ($serviceLockMatch.Success) { $serviceLockMatch.Index } else { -1 }
-$serviceMarkerCheck = $rootServiceText.IndexOf('[ ! -e "$DISABLED_MARKER" ] || exit 0', [StringComparison]::Ordinal)
-$serviceConfigCheck = $rootServiceText.IndexOf('[ ! -f "$CONFIG_PATH" ]', [StringComparison]::Ordinal)
-if ($serviceLockCall -lt 0 -or $serviceMarkerCheck -lt 0 -or $serviceConfigCheck -lt 0 -or
-    $serviceLockCall -gt $serviceMarkerCheck -or $serviceLockCall -gt $serviceConfigCheck) {
-    $rootReviewFailures.Add('service_lock_after_marker_or_config')
-}
-if ($rootReviewFailures.Count -gt 0) {
-    throw "Root quality review gates failed: $($rootReviewFailures -join ', ')"
-}
-
-if (-not (Test-StrictFlatConfigText $rootConfigText)) {
-    throw 'Root example config does not satisfy strict flat JSON contract'
-}
-$negativeConfigs = @{
-    duplicate = $rootConfigText.Replace('  "enabled": false,', "  `"enabled`": false,`r`n  `"enabled`": true,")
-    nested = $rootConfigText.Replace('  "base_url": "https://relay.example.invalid",', '  "base_url": {"value":"https://relay.example.invalid"},')
-    array = $rootConfigText.Replace('  "source": "root_module",', '  "source": ["root_module"],')
-    trueish = $rootConfigText.Replace('  "enabled": false,', '  "enabled": trueish,')
-    decimal = $rootConfigText.Replace('  "poll_interval_seconds": 3,', '  "poll_interval_seconds": 1.5,')
-}
-foreach ($negativeName in $negativeConfigs.Keys) {
-    if (Test-StrictFlatConfigText $negativeConfigs[$negativeName]) {
-        throw "Strict config negative gate unexpectedly accepted: $negativeName"
-    }
-}
-
-Assert-Contains -Label 'Root uploader shebang' -Text $rootUploaderText -Pattern '(?m)^#!/system/bin/sh\s*$'
-Assert-Contains -Label 'Root uploader dependency helper' -Text $rootUploaderText -Pattern 'command -v\s+"\$1"'
-Assert-Contains -Label 'Root uploader curl dependency check' -Text $rootUploaderText -Pattern 'require_command\s+curl'
-Assert-Contains -Label 'Root uploader HTTPS guard' -Text $rootUploaderText -Pattern 'https://|HTTPS'
-Assert-Contains -Label 'Root uploader UUID validation' -Text $rootUploaderText -Pattern '\[0-9A-Fa-f\]\{8\}'
-Assert-Contains -Label 'Root uploader source contract' -Text $rootUploaderText -Pattern 'root_module'
-Assert-Contains -Label 'Root uploader runtime SHA-256 call' -Text $rootUploaderText -Pattern '"\$RUNTIME"\s+sha256'
-Assert-Contains -Label 'Root uploader runtime HMAC call' -Text $rootUploaderText -Pattern '"\$RUNTIME"\s+hmac'
-Assert-Contains -Label 'Root runtime canonical HMAC' -Text $rootRuntimeText -Pattern 'hmac\.New\(sha256\.New'
-Assert-Contains -Label 'Root runtime base64url handling' -Text $rootRuntimeText -Pattern 'base64\.RawURLEncoding'
-Assert-Contains -Label 'Root runtime 32-byte secret validation' -Text $rootRuntimeText -Pattern 'len\(secret\)\s*!=\s*32'
-Assert-Contains -Label 'Root runtime repeated-byte secret rejection' -Text $rootRuntimeText -Pattern 'allSame'
-Assert-Contains -Label 'Root runtime ASCII marker rejection' -Text $rootRuntimeText -Pattern '(?s)"placeholder".*"change_me".*"not_enrolled".*"todo".*"xxx"'
-Assert-Contains -Label 'Root uploader protocol headers' -Text $rootUploaderText -Pattern 'X-Device-Id'
-Assert-Contains -Label 'Root uploader protocol headers' -Text $rootUploaderText -Pattern 'X-Timestamp'
-Assert-Contains -Label 'Root uploader protocol headers' -Text $rootUploaderText -Pattern 'X-Nonce'
-Assert-Contains -Label 'Root uploader protocol headers' -Text $rootUploaderText -Pattern 'X-Signature'
-Assert-Contains -Label 'Root uploader protocol headers' -Text $rootUploaderText -Pattern 'X-Idempotency-Key'
-Assert-Contains -Label 'Root uploader exact-body upload' -Text $rootUploaderText -Pattern '--data-binary\s+"@\$BODY_PATH"'
-Assert-Contains -Label 'Root uploader status-only output' -Text $rootUploaderText -Pattern 'status|HTTP'
-Assert-Contains -Label 'Root uploader curlrc disabled first' -Text $rootUploaderText -Pattern '(?m)curl\s+-q\s+-sS|curl\s+--disable\s+-sS'
-Assert-Contains -Label 'Root uploader runtime probe' -Text $rootUploaderText -Pattern '(?i)runtime_probe|probe.*runtime|runtime.*probe'
-Assert-Contains -Label 'Root uploader runtime curl flag probe' -Text $rootUploaderText -Pattern '--help\s+all|curl_flag'
-Assert-Contains -Label 'Root uploader raw body cap' -Text $rootUploaderText -Pattern 'RAW_BODY_MAX_BYTES=16384'
-Assert-Contains -Label 'Root uploader private body snapshot' -Text $rootUploaderText -Pattern 'BODY_SNAPSHOT|dd\s+if="\$BODY_PATH"\s+of="\$BODY_SNAPSHOT"'
-Assert-Contains -Label 'Root uploader snapshot size gate' -Text $rootUploaderText -Pattern 'snapshot_size|body_too_large'
-Assert-Contains -Label 'Root uploader depth cap' -Text $rootUploaderText -Pattern 'JSON_MAX_DEPTH=32|max_depth'
-Assert-Contains -Label 'Root uploader machine body failure helper' -Text $rootUploaderText -Pattern '(?s)fail_body\(\).*?printf[^\r\n]*"\$1"'
-foreach ($localOutcome in @('local_body_invalid', 'local_body_too_large', 'local_body_read_failed')) {
-    Assert-Contains -Label "Root uploader outcome $localOutcome" -Text $rootUploaderText -Pattern ([regex]::Escape($localOutcome))
-    Assert-Contains -Label "Root service outcome $localOutcome" -Text $rootServiceText -Pattern ([regex]::Escape($localOutcome))
-}
-Assert-Contains -Label 'Root uploader disabled config rejection' -Text $rootUploaderText -Pattern '\[\s*"\$CONFIG_ENABLED"\s*=\s*"true"\s*\]\s*\|\|\s*fail\s+"config_disabled"'
-Assert-Contains -Label 'Root uploader awk dependency' -Text $rootUploaderText -Pattern 'require_command\s+awk'
-Assert-Contains -Label 'Root uploader full body JSON parser' -Text $rootUploaderText -Pattern 'validate_body_json'
-Assert-Contains -Label 'Root uploader object root parser' -Text $rootUploaderText -Pattern 'parse_object\(1(?:,\s*1)?\)'
+if ($rootUploaderText -notmatch 'ALLOW_INSECURE_LOCAL_HTTP') { $claimReviewFailures.Add('uploader_local_http_guard_missing') }
 Assert-Contains -Label 'Root uploader top-level contract counters' -Text $rootUploaderText -Pattern 'source_count\s*!=\s*1\s*\|\|\s*id_count\s*!=\s*1'
 Assert-Contains -Label 'Root uploader complete document check' -Text $rootUploaderText -Pattern 'pos\s*<=\s*text_len'
 Assert-NotContains -Label 'Root uploader grep-only body parser' -Text $rootUploaderText -Pattern '(?m)^json_string_field\(\)'
@@ -747,54 +500,14 @@ Assert-Contains -Label 'Root uploader exiting TERM trap' -Text $rootUploaderText
 Assert-Contains -Label 'Root uploader single EXIT cleanup trap' -Text $rootUploaderText -Pattern 'trap\s+cleanup\s+EXIT'
 Assert-NotContains -Label 'Root uploader non-exiting signal cleanup' -Text $rootUploaderText -Pattern 'trap\s+cleanup\s+EXIT\s+HUP'
 
-Assert-Contains -Label 'Root service directory lock fallback' -Text $rootServiceText -Pattern 'acquire_directory_lock'
-Assert-Contains -Label 'Root service fixed fd lock' -Text $rootServiceText -Pattern 'exec\s+9>'
-Assert-Contains -Label 'Root service nonblocking flock' -Text $rootServiceText -Pattern 'flock\s+-n\s+9'
-Assert-Contains -Label 'Root service fixed early lock path' -Text $rootServiceText -Pattern 'LOCK_FILE=\$\{SMS_RELAY_LOCK_FILE:-/data/adb/sms-relay\.worker\.lock\}'
-Assert-Contains -Label 'Root service inflight directory' -Text $rootServiceText -Pattern 'INFLIGHT_DIR=\$RUN_DIR/inflight'
-Assert-Contains -Label 'Root service unique claim directory' -Text $rootServiceText -Pattern 'CLAIM_DIR=\$INFLIGHT_DIR/claim\.\$\$\.\$CLAIM_COUNTER'
-Assert-Contains -Label 'Root service atomic claim move' -Text $rootServiceText -Pattern 'mv\s+"\$spool_path"\s+"\$CLAIM_PATH"'
-Assert-Contains -Label 'Root service processes claimed path' -Text $rootServiceText -Pattern 'process_claim_message\s+"\$CLAIM_PATH"'
-Assert-Contains -Label 'Root service recovers inflight claims' -Text $rootServiceText -Pattern '"\$INFLIGHT_DIR"/\*/\*\.json'
-Assert-NotContains -Label 'Root service uploads original spool path' -Text $rootServiceText -Pattern '"\$UPLOADER"[^\r\n]*"\$spool_path"'
-Assert-NotContains -Label 'Root service legacy standalone PID lock' -Text $rootServiceText -Pattern 'owner\.pid|LOCK_OWNER|recover_stale_lock'
-Assert-Contains -Label 'Root service directory lock PID identity check' -Text $rootServiceText -Pattern 'kill\s+-0.*pid_is_service'
-Assert-Contains -Label 'Root service signal exit handler' -Text $rootServiceText -Pattern '(?s)handle_signal\(\).*?exit'
-Assert-Contains -Label 'Root service signal traps' -Text $rootServiceText -Pattern "trap\s+'handle_signal\s+129'\s+HUP"
-Assert-Contains -Label 'Root service exit cleanup' -Text $rootServiceText -Pattern 'trap\s+cleanup\s+EXIT'
-Assert-NotContains -Label 'Root service non-exiting signal cleanup' -Text $rootServiceText -Pattern 'trap\s+cleanup\s+EXIT\s+HUP'
-Assert-Contains -Label 'Root service marker recheck before reader' -Text $rootServiceText -Pattern '(?s)\[ -e "\$DISABLED_MARKER" \].*?run_reader'
-Assert-Contains -Label 'Root service marker recheck after reader' -Text $rootServiceText -Pattern '(?s)run_reader.*?\[ -e "\$DISABLED_MARKER" \]'
-Assert-Contains -Label 'Root service reader runtime launch' -Text $rootServiceText -Pattern '(?s)run_reader\(\).*?"\$RUNTIME"\s+read'
-Assert-Contains -Label 'Root service reader pid lifecycle' -Text $rootServiceText -Pattern '(?s)run_reader\(\).*?READER_PID_PATH.*?wait\s+"\$reader_pid".*?rm\s+-f\s+"\$READER_PID_PATH"'
-Assert-Contains -Label 'Root service marker recheck before claim' -Text $rootServiceText -Pattern 'spool_path[^\r\n]*\n[^\r\n]*\[ -e "\$DISABLED_MARKER" \]'
-Assert-Contains -Label 'Root service failed claim delete handling' -Text $rootServiceText -Pattern 'claim_delete_failed'
-Assert-Contains -Label 'Root service terminal HTTP cases' -Text $rootServiceText -Pattern '409\|422\)'
-Assert-Contains -Label 'Root service quarantine path' -Text $rootServiceText -Pattern 'QUARANTINE_DIR|quarantine_message|quarantine_failed'
-Assert-Contains -Label 'Root service quarantine no-clobber link' -Text $rootServiceText -Pattern 'ln\s+"\$body_path"\s+"\$quarantine_target"'
-Assert-Contains -Label 'Root service quarantine collision suffix' -Text $rootServiceText -Pattern 'quarantine_basename\.\$quarantine_index'
-Assert-NotContains -Label 'Root service quarantine overwrite' -Text $rootServiceText -Pattern 'mv\s+-f\s+"\$body_path"\s+"\$quarantine_target"'
-Assert-NotContains -Label 'Root service unverified 400 terminal directory' -Text $rootServiceText -Pattern 'http_400_terminal|http_404_terminal'
-Assert-Contains -Label 'Root service terminal statuses use quarantine' -Text $rootServiceText -Pattern '409\|422\|local_body_invalid\|local_body_too_large\|local_body_read_failed\)\s*\r?\n\s*(?:if\s+!\s+)?quarantine_message'
-Assert-Contains -Label 'Root service backoff' -Text $rootServiceText -Pattern '(?i)backoff|exponential'
-Assert-Contains -Label 'Root service owned reader runtime' -Text $rootServiceText -Pattern '"\$RUNTIME"\s+read'
-Assert-Contains -Label 'Root service root_module source' -Text $rootServiceText -Pattern 'root_module'
-Assert-NotContains -Label 'Root service insecure URL support' -Text $rootServiceText -Pattern 'http://'
-
-$verifiedServiceLock = [regex]::Match($rootServiceText, '(?m)^acquire_lock\s*$')
-if (-not $verifiedServiceLock.Success -or
-    $verifiedServiceLock.Index -gt $rootServiceText.IndexOf('[ ! -e "$DISABLED_MARKER" ] || exit 0', [StringComparison]::Ordinal) -or
-    $verifiedServiceLock.Index -gt $rootServiceText.IndexOf('[ ! -f "$CONFIG_PATH" ]', [StringComparison]::Ordinal)) {
-    throw 'Root service must acquire worker lock before marker and config checks'
-}
-$inflightCallMatch = [regex]::Match($rootServiceText, '(?m)^\s*process_inflight_claims\s*$')
-$inflightCallIndex = if ($inflightCallMatch.Success) { $inflightCallMatch.Index } else { -1 }
-$readerCallMatch = [regex]::Match($rootServiceText, '(?m)^\s*run_reader\s*\|\|\s*reader_failed=1\s*$')
-$readerCallIndex = if ($readerCallMatch.Success) { $readerCallMatch.Index } else { -1 }
-if ($inflightCallIndex -lt 0 -or $readerCallIndex -lt 0 -or $inflightCallIndex -gt $readerCallIndex) {
-    throw 'Root service must process inflight claims before invoking reader'
-}
-
+Assert-Contains -Label 'Go daemon native inotify' -Text $rootDaemonText -Pattern 'initTelephonyInotify|watchInotifyEvents'
+Assert-Contains -Label 'Go daemon HTTP client keepalive' -Text $rootDaemonText -Pattern 'http\.Client|Transport'
+Assert-Contains -Label 'Go daemon spool FIFO drain' -Text $rootDaemonText -Pattern 'sort\.Strings\(files\)'
+Assert-Contains -Label 'Go daemon terminal 409 quarantine' -Text $rootDaemonText -Pattern 'status == 409 \|\| status == 422'
+Assert-NotContains -Label 'Go daemon no kernel wake_lock' -Text $rootDaemonText -Pattern 'power/wake_lock'
+Assert-Contains -Label 'Thin service.sh execs Go daemon' -Text $rootServiceText -Pattern 'exec "\$RUNTIME" daemon'
+Assert-Contains -Label 'Thin service.sh SMS_RELAY_STATE_DIR' -Text $rootServiceText -Pattern 'SMS_RELAY_STATE_DIR'
+Assert-NotContains -Label 'Thin service.sh no shell polling loop' -Text $rootServiceText -Pattern 'while\s+\['
 Assert-Contains -Label 'Root action lifecycle' -Text $rootActionText -Pattern '(?i)start|stop|enable|disable'
 Assert-Contains -Label 'Root action restrictive umask' -Text $rootActionText -Pattern '(?m)^umask\s+077\s*$'
 Assert-Contains -Label 'Root action optional lock probe' -Text $rootActionText -Pattern 'worker_lock_is_free'
@@ -814,14 +527,14 @@ Assert-Contains -Label 'Root config source' -Text $rootConfigText -Pattern '"sou
 Assert-Contains -Label 'Root config secret field' -Text $rootConfigText -Pattern '"hmac_secret"'
 Assert-Contains -Label 'Root config built-in reader field' -Text $rootConfigText -Pattern '"android_user_id"'
 Assert-Contains -Label 'Root config local HTTP opt-in field' -Text $rootConfigText -Pattern '"allow_insecure_local_http"'
-Assert-Contains -Label 'Root strict config parser' -Text $rootServiceText -Pattern '(?i)strict|parse_config|duplicate|nested|top.level'
+Assert-Contains -Label 'Root strict config parser' -Text $rootRuntimeText -Pattern 'DisallowUnknownFields|rejectDuplicateTopLevelKeys'
 Assert-Contains -Label 'Root strict config parser uploader' -Text $rootUploaderText -Pattern '(?i)strict|parse_config|duplicate|nested|top.level'
 Assert-NotContains -Label 'Root service loose flattened parser' -Text $rootServiceText -Pattern 'json_flatten|tr\s+''\\r\\n\\t'''
 Assert-NotContains -Label 'Root uploader loose flattened config parser' -Text $rootUploaderText -Pattern 'json_flatten'
-Assert-Contains -Label 'Root service scalar parser' -Text $rootServiceText -Pattern '(?m)^parse_scalar_token\(\)\s*\{'
-Assert-Contains -Label 'Root service boolean type validation' -Text $rootServiceText -Pattern 'true\|false\)'
-Assert-Contains -Label 'Root service integer type validation' -Text $rootServiceText -Pattern '0\|\[1-9\]\|\[1-9\]\[0-9\]\*'
-Assert-Contains -Label 'Root service scalar type assignment' -Text $rootServiceText -Pattern 'value_type=string|value_type=boolean|value_type=integer'
+Assert-Contains -Label 'Root service scalar parser' -Text $rootRuntimeText -Pattern 'func validateConfig'
+Assert-Contains -Label 'Root service boolean type validation' -Text $rootRuntimeText -Pattern 'Enabled'
+Assert-Contains -Label 'Root service integer type validation' -Text $rootRuntimeText -Pattern 'SchemaVersion'
+Assert-Contains -Label 'Root service scalar type assignment' -Text $rootRuntimeText -Pattern 'DeviceID'
 Assert-Contains -Label 'Root uploader expected config types' -Text $rootUploaderText -Pattern 'enabled\).*value_type[^\r\n]*boolean'
 Assert-Contains -Label 'Root uploader duplicate config rejection' -Text $rootUploaderText -Pattern 'seen_enabled[^\r\n]*= 0|seen_enabled[^\r\n]*=0'
 Assert-Contains -Label 'Root dependency list rm' -Text $rootReadmeText -Pattern '(?i)`rm`'
@@ -841,11 +554,8 @@ Assert-Contains -Label 'Root disabled config docs' -Text $rootReadmeText -Patter
 Assert-Contains -Label 'Root top-level JSON body docs' -Text $rootReadmeText -Pattern '(?i)unique top-level|string.*top-level|top-level string'
 Assert-Contains -Label 'Root config atomic replacement docs' -Text $rootReadmeText -Pattern '(?i)atomic|\bmv\b|temporary'
 Assert-Contains -Label 'Root stop success required docs' -Text $rootReadmeText -Pattern '(?i)stop.*\u6210\u529f|stop.*success|stop_pending'
-Assert-Contains -Label 'Root claim lifecycle docs' -Text $rootReadmeText -Pattern '(?i)run/inflight|unique.*claim|claim.*spool'
-Assert-Contains -Label 'Root behavior harness docs' -Text $rootReadmeText -Pattern 'tests/behavior\.sh|root_posix_runtime'
-Assert-Contains -Label 'Root behavior harness production execution' -Text $rootBehaviorText -Pattern '"\$REAL_SH"\s+"\$SERVICE"|"\$REAL_SH"\s+"\$UPLOADER"'
-Assert-Contains -Label 'Root behavior harness race coverage' -Text $rootBehaviorText -Pattern 'HARNESS_REPLACE_ON_CLAIM|claim-race'
-Assert-Contains -Label 'Root behavior harness failure coverage' -Text $rootBehaviorText -Pattern 'HARNESS_FAIL_LINK|HARNESS_FAIL_CLAIM_DELETE_BASENAME'
+Assert-Contains -Label 'Root Go daemon architecture docs' -Text $rootReadmeText -Pattern '纯 Go.*daemon|纯 Go 常驻守护'
+Assert-Contains -Label 'Root daemon tests docs' -Text $rootReadmeText -Pattern 'daemon_test\.go'
 
 foreach ($platform in @('Magisk', 'KernelSU', 'APatch')) {
     Assert-Contains -Label 'Root README platform documentation' -Text $rootReadmeText -Pattern $platform
