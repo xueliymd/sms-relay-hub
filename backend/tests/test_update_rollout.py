@@ -86,7 +86,8 @@ def test_full_update_waits_for_health_and_advances_only_release_defaults(tmp_pat
     assert result.returncode == 0, result.stderr
     assert "up -d --wait --wait-timeout 180" in calls
     configuration = (target / "deploy" / ".env").read_text(encoding="utf-8")
-    assert "PLATFORM_VERSION=1.2.15" in configuration
+    from app.core.config import settings
+    assert f"PLATFORM_VERSION={settings.platform_version}" in configuration
     assert "OTP_TTL_SECONDS=600" in configuration
     assert "OPERATOR_SETTING=keep" in configuration
     assert "update complete" in result.stdout

@@ -197,21 +197,9 @@ def test_claim_latest_posts_filters_and_returns_none_for_404() -> None:
     assert event is not None and event.code == "112233"
 
 
-def test_script_api_client_supports_device_only_subscription_and_claim() -> None:
-    client = ScriptApiClient(
-        "https://relay.test",
-        "script-token",
-        device_id="11111111-2222-3333-4444-555555555555",
-        sim_slot=0,
-    )
-    assert "phone_number=" not in client.claim_text_url
-    assert "device_id=11111111-2222-3333-4444-555555555555" in client.claim_text_url
-    assert client.claim_payload() == {
-        "device_id": "11111111-2222-3333-4444-555555555555",
-        "sim_slot": 0,
-    }
-    assert build_subscription_frame(client) == {
-        "type": "subscribe",
-        "device_id": "11111111-2222-3333-4444-555555555555",
-        "sim_slot": 0,
-    }
+import pytest
+
+
+def test_script_api_client_requires_phone_number() -> None:
+    with pytest.raises(ValueError, match="phone_number is required"):
+        ScriptApiClient("https://relay.test", "script-token", device_id="11111111-2222-3333-4444-555555555555")

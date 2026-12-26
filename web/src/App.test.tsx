@@ -1168,6 +1168,21 @@ test("the API tutorial derives the WebSocket URL from the site origin instead of
   expect(pythonSample).toHaveTextContent("asyncio.wait_for(ws.recv(), timeout=170)");
   expect(screen.getByText((_, element) => element?.className === "tutorial-note" && element.textContent?.includes("连接地址") === true))
     .toHaveTextContent(wsUrl);
+  expect(screen.getByText("0. 手机号匹配流程与「模式三 / 未设置」兜底")).toBeInTheDocument();
+  expect(
+    screen.getByText(
+      (_, element) =>
+        element?.tagName === "CODE"
+        && element.textContent?.includes('{"type":"subscribe","phone_number":"13800138000","sender":"阿里巴巴","keyword":"验证码"}') === true,
+    ),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByText(
+      (_, element) =>
+        element?.tagName === "CODE"
+        && (element.textContent ?? "").includes("GET /api/v1/otp/claim.txt?phone_number="),
+    ),
+  ).toBeInTheDocument();
 });
 
 test("取码记录展示来源短信，取码状态与阅读状态分开渲染", async () => {

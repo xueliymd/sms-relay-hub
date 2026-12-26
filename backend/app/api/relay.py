@@ -230,10 +230,9 @@ def _subscription_from_frame(frame: Any) -> OtpSubscription:
     if not isinstance(frame, dict):
         raise ValueError("subscribe frame is required")
     phone_number = frame.get("phone_number")
-    if phone_number is not None and not isinstance(phone_number, str):
-        raise ValueError("phone_number must be a string")
-    if isinstance(phone_number, str):
-        phone_number = phone_number.strip() or None
+    if not isinstance(phone_number, str) or not phone_number.strip():
+        raise ValueError("phone_number is required")
+    phone_number = phone_number.strip()
     device_id = frame.get("device_id")
     if device_id is not None:
         if not isinstance(device_id, str) or not device_id.strip():
@@ -629,7 +628,11 @@ async def root_ingest_websocket(websocket: WebSocket) -> None:
                 }
             )
             if not duplicate:
-                otp_event = await asyncio.to_thread(store.get_otp_delivery, message.id)
+                otp_event = (
+                    message.otp_event
+                    if message.otp_event is not None
+                    else await asyncio.to_thread(store.get_otp_delivery, message.id)
+                )
                 _schedule_ingest_side_effects(message, otp_event)
     except WebSocketDisconnect:
         return
@@ -697,7 +700,7 @@ def _serialize_message(message: Any, *, otp_code: str | None = None) -> dict[str
     }
 
 
-def _serialize_message_with_otp(message: Any) -> dict[str, Any]:
+def _serialize_message_with_otp(message: Any, *, known_otp_status: str | None = None) -> dict[str, Any]:
     """Serialize one message together with its OTP state.
 
     Uses the same lookup rules as the list endpoint, so a REST backfill and the
@@ -707,6 +710,10 @@ def _serialize_message_with_otp(message: Any) -> dict[str, Any]:
     (only the list/single-message queries populate it), so without this the live
     event would always say ``null`` while REST said ``available``.
     """
+    if known_otp_status is not None:
+        event = _serialize_message(message, otp_code=None)
+        event["otp_status"] = known_otp_status
+        return event
     state = store.get_otp_states([message.id]).get(str(message.id)) or {}
     event = _serialize_message(message, otp_code=state.get("code"))
     event["otp_status"] = state.get("status")
@@ -714,7 +721,11 @@ def _serialize_message_with_otp(message: Any) -> dict[str, Any]:
 
 
 async def _publish_admin_message(message: Any) -> None:
-    event = await asyncio.to_thread(_serialize_message_with_otp, message)
+    await _publish_admin_message_with_status(message, known_otp_status=None)
+
+
+async def _publish_admin_message_with_status(message: Any, *, known_otp_status: str | None) -> None:
+    event = await asyncio.to_thread(_serialize_message_with_otp, message, known_otp_status=known_otp_status)
     event["type"] = "message"
     event["cursor"] = {"created_at": event["created_at"], "id": event["id"]}
     await admin_message_broker.publish(event)
@@ -1937,7 +1948,11 @@ async def ingest_shortcut(
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise RelayError(422, "invalid_message", str(exc)) from exc
     if not duplicate:
-        otp_event = await asyncio.to_thread(store.get_otp_delivery, message.id)
+        otp_event = (
+            message.otp_event
+            if message.otp_event is not None
+            else await asyncio.to_thread(store.get_otp_delivery, message.id)
+        )
         _schedule_ingest_side_effects(message, otp_event)
     return JSONResponse(
         status_code=200 if duplicate else 201,
@@ -1986,7 +2001,11 @@ async def ingest_webmessage(
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise RelayError(422, "invalid_message", str(exc)) from exc
     if not duplicate:
-        otp_event = await asyncio.to_thread(store.get_otp_delivery, message.id)
+        otp_event = (
+            message.otp_event
+            if message.otp_event is not None
+            else await asyncio.to_thread(store.get_otp_delivery, message.id)
+        )
         _schedule_ingest_side_effects(message, otp_event)
     return JSONResponse(
         status_code=200 if duplicate else 201,
@@ -2036,7 +2055,11 @@ async def ingest_mqtt(
     except (MqttContractError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise RelayError(422, "invalid_message", str(exc)) from exc
     if not duplicate:
-        otp_event = await asyncio.to_thread(store.get_otp_delivery, message.id)
+        otp_event = (
+            message.otp_event
+            if message.otp_event is not None
+            else await asyncio.to_thread(store.get_otp_delivery, message.id)
+        )
         _schedule_ingest_side_effects(message, otp_event)
     return JSONResponse(
         status_code=200 if duplicate else 201,
@@ -2077,7 +2100,11 @@ async def ingest(request: Request, authorization: str | None = Header(default=No
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise RelayError(422, "invalid_message", str(exc)) from exc
     if not duplicate:
-        otp_event = await asyncio.to_thread(store.get_otp_delivery, message.id)
+        otp_event = (
+            message.otp_event
+            if message.otp_event is not None
+            else await asyncio.to_thread(store.get_otp_delivery, message.id)
+        )
         _schedule_ingest_side_effects(message, otp_event)
     return JSONResponse(status_code=200 if duplicate else 201, content={"accepted": True, "duplicate": duplicate, "message_id": str(message.id)})
 
@@ -2094,17 +2121,8 @@ async def claim_otp(
     if not isinstance(payload, dict):
         raise RelayError(422, "invalid_claim_filter", "Request body must be a JSON object")
     raw_phone = payload.get("phone_number")
-    raw_device = payload.get("device_id")
-    raw_slot = payload.get("sim_slot")
-    has_phone = isinstance(raw_phone, str) and bool(raw_phone.strip())
-    has_device = isinstance(raw_device, str) and bool(raw_device.strip())
-    has_slot = isinstance(raw_slot, int) and not isinstance(raw_slot, bool) and raw_slot >= 0
-    if not has_phone and not has_device and not has_slot:
-        raise RelayError(
-            422,
-            "phone_number_required",
-            "phone_number, device_id or sim_slot is required for OTP claim",
-        )
+    if not isinstance(raw_phone, str) or not raw_phone.strip():
+        raise RelayError(422, "phone_number_required", "phone_number is required for OTP claim")
     try:
         filters = _subscription_from_frame({**payload, "type": "subscribe"})
     except (TypeError, ValueError) as exc:
@@ -2125,7 +2143,8 @@ async def claim_otp(
     message = await asyncio.to_thread(store.get_message, otp.message_id)
     if not message:
         raise RelayError(404, "message_not_found", "Source message no longer exists")
-    await _publish_admin_message(message)
+    # Respond to script immediately after atomic DB commit; notify admin WS in background.
+    _track_background_task(_publish_admin_message_with_status(message, known_otp_status="claimed"))
     return {
         "otp_id": str(otp.id),
         "code": otp.code,
@@ -2151,25 +2170,19 @@ async def claim_otp_text(
     authorization: str | None = Header(default=None),
 ) -> PlainTextResponse:
     _authenticate_script_token(_script_token_from_authorization(authorization), _client_ip(request))
-    has_phone = isinstance(phone_number, str) and bool(phone_number.strip())
-    if not has_phone and device_id is None and sim_slot is None:
-        raise RelayError(
-            422,
-            "phone_number_required",
-            "phone_number, device_id or sim_slot is required for OTP claim",
-        )
-    if has_phone and phone_number is not None:
-        try:
-            phone_number = normalize_phone_number(phone_number)
-        except ValueError as exc:
-            raise RelayError(422, "invalid_claim_filter", "phone_number is invalid") from exc
+    if not isinstance(phone_number, str) or not phone_number.strip():
+        raise RelayError(422, "phone_number_required", "phone_number is required for OTP claim")
+    try:
+        phone_number = normalize_phone_number(phone_number)
+    except ValueError as exc:
+        raise RelayError(422, "invalid_claim_filter", "phone_number is invalid") from exc
     if sim_slot is not None and sim_slot < 0:
         raise RelayError(422, "invalid_claim_filter", "sim_slot must be a non-negative integer")
     try:
         otp = await asyncio.to_thread(
             store.claim,
             device_id=device_id,
-            phone_number=phone_number if has_phone else None,
+            phone_number=phone_number,
             sim_slot=sim_slot,
             sender=sender,
             keyword=keyword,
@@ -2180,7 +2193,7 @@ async def claim_otp_text(
         raise RelayError(404, "otp_not_available", "No available OTP matched the filters") from exc
     message = await asyncio.to_thread(store.get_message, otp.message_id)
     if message is not None:
-        await _publish_admin_message(message)
+        _track_background_task(_publish_admin_message_with_status(message, known_otp_status="claimed"))
     return PlainTextResponse(otp.code)
 
 
@@ -2697,7 +2710,11 @@ async def ingest_voice_call(
         raise RelayError(422, "invalid_message", str(exc)) from exc
 
     if not duplicate:
-        otp_event = await asyncio.to_thread(store.get_otp_delivery, message.id)
+        otp_event = (
+            message.otp_event
+            if message.otp_event is not None
+            else await asyncio.to_thread(store.get_otp_delivery, message.id)
+        )
         _schedule_ingest_side_effects(message, otp_event)
 
     return JSONResponse(

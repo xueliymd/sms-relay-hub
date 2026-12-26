@@ -109,24 +109,45 @@ class RcsNotificationListenerService : NotificationListenerService() {
         if (fresh.messages.isEmpty()) return
 
         val titleHint = extracted.fallbackTitle.orEmpty()
-        val hintSubId = readSubscriptionHint(notification, sbn.groupKey)
-        val hintSlot = readSlotHint(notification, sbn.groupKey, titleHint)
         val delayMs = if (notifOnlyMode) {
             // Pure notification mode: deliver immediately (like SMSHelper mode 3), no settle wait.
             0L
         } else {
             RcsMessageCore.NOTIFICATION_SETTLE_DELAY_MS
         }
-        for ((sender, body) in fresh.messages) {
-            try {
-                settleExecutor.schedule(
-                    { runCatching { deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot, notifOnlyMode) } },
-                    delayMs,
-                    TimeUnit.MILLISECONDS,
-                )
-            } catch (_: RuntimeException) {
-                // Executor may be shutting down on service destroy; drop safely.
-            }
+        // Heavy hint work (nested Bundle scan + SubscriptionManager binder IPC) runs on our
+        // background executor, never on the system notification-listener binder thread.
+        val groupKey = sbn.groupKey
+        try {
+            settleExecutor.schedule(
+                {
+                    runCatching {
+                        val hintSubId = readSubscriptionHint(notification, groupKey)
+                        val hintSlot = readSlotHint(notification, groupKey, titleHint)
+                        if (delayMs <= 0L) {
+                            for ((sender, body) in fresh.messages) {
+                                deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot, true)
+                            }
+                        } else {
+                            for ((sender, body) in fresh.messages) {
+                                settleExecutor.schedule(
+                                    {
+                                        runCatching {
+                                            deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot, false)
+                                        }
+                                    },
+                                    delayMs,
+                                    TimeUnit.MILLISECONDS,
+                                )
+                            }
+                        }
+                    }
+                },
+                0L,
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (_: RuntimeException) {
+            // Executor may be shutting down on service destroy; drop safely.
         }
     }
 
@@ -330,25 +351,36 @@ class RcsNotificationListenerService : NotificationListenerService() {
         if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_PHONE_STATE) !=
             PackageManager.PERMISSION_GRANTED
         ) return null
-        return runCatching {
-            val sm = appContext.getSystemService(android.telephony.SubscriptionManager::class.java) ?: return null
-            val active = sm.activeSubscriptionInfoList.orEmpty()
-            if (active.size < 2) return null
-            val matches = active.filter { info ->
-                val display = info.displayName?.toString()?.trim().orEmpty()
-                // Only custom display names (avoid matching generic "中国移动" on both SIMs,
-                // and only when title isn't just the sender name equal to carrierName).
-                display.length >= 2 && title != display && title.contains(display)
-            }
-            if (matches.size == 1) {
-                val s = matches[0]
-                val subId = s.subscriptionId
-                val slot = s.simSlotIndex
-                if (slot >= 0) subId to slot else null
-            } else {
-                null
-            }
-        }.getOrNull()
+        val nowMs = System.currentTimeMillis()
+        val cached = cachedActiveSimLabels
+        val labels: List<Triple<Int, Int, String>> = if (
+            cached != null && nowMs - cached.first in 0 until SIM_LABEL_CACHE_TTL_MS
+        ) {
+            cached.second
+        } else {
+            val sm = appContext.getSystemService(android.telephony.SubscriptionManager::class.java)
+                ?: return null
+            val loaded = runCatching {
+                sm.activeSubscriptionInfoList.orEmpty().mapNotNull { info ->
+                    val display = info.displayName?.toString()?.trim().orEmpty()
+                    if (display.length >= 2 && info.simSlotIndex >= 0) {
+                        Triple(info.subscriptionId, info.simSlotIndex, display)
+                    } else null
+                }
+            }.getOrNull() ?: return null
+            cachedActiveSimLabels = nowMs to loaded
+            loaded
+        }
+        if (labels.size < 2) return null
+        val matches = labels.filter { (_, _, display) ->
+            title != display && title.contains(display)
+        }
+        return if (matches.size == 1) {
+            val (subId, slot, _) = matches[0]
+            subId to slot
+        } else {
+            null
+        }
     }
 
     companion object {
@@ -359,5 +391,9 @@ class RcsNotificationListenerService : NotificationListenerService() {
         private val dbExecutor = Executors.newSingleThreadExecutor { task ->
             Thread(task, "rcs-notif-db").apply { isDaemon = true }
         }
+
+        private const val SIM_LABEL_CACHE_TTL_MS = 15_000L
+        @Volatile
+        private var cachedActiveSimLabels: Pair<Long, List<Triple<Int, Int, String>>>? = null
     }
 }

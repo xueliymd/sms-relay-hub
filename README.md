@@ -254,17 +254,26 @@ Root 模块默认使用 HTTP；也可在模块控制台选择 WebSocket 或 MQTT
 ### 脚本取码流程
 
 1. 设备把新短信上报后，服务端解析出验证码并创建独立的 OTP `id`；OTP 的 `message_id` 只用于关联来源短信记录，不需要脚本提交或展示短信正文。
-2. 正常取码使用 `/api/v1/ws/otp`：先发送 `{"type":"auth","token":"脚本 API 令牌"}`，再发送 `{"type":"subscribe","phone_number":"+8613800138000"}`（也可改为只传 `device_id`，或附加 `sim_slot`）。平台只推送订阅后新产生并匹配的验证码，不发送短信正文。
-3. **按手机号匹配规则（精确优先 + 绑定设备兜底，1.2.15 起）**：
-   - **第一优先（精确匹配）**：短信已识别出卡槽/接收手机号（`receiving_phone`）时，严格按 `phone_number` 匹配；卡 2 已识别的码绝不会推给卡 1 的脚本。
-   - **第二优先（模式三 / 未设置兜底）**：当精确匹配暂时没有可取码时，平台自动查找**绑定了该 `phone_number` 的设备**（`device_sim_profiles` 中保存过该号码的设备；若订阅同时指定 `device_id` 则限定该设备），从这些设备里取**最新一条接收号码仍为「未设置」的验证码短信**推送给脚本或供领取。这专门解决模式三（纯通知直收）分不清卡槽导致永远「待领取」的问题。
-   - 其他设备上的「未设置」短信不会被该号码领走；语音通话转写记录（`source=voice_call`）保持严格卡槽隔离、不参与跨卡槽兜底（只传 `device_id` 且不加 `phone_number` 时仍可领取）。只传 `device_id`（不传 `phone_number`）时，直接取该设备最新一条可用验证码（含「未设置」）。
-4. 断线重连或纯轮询可调用 `POST /api/v1/otp/claim`（JSON：`{"phone_number":"..."}` 或 `{"device_id":"..."}`），以及 `GET /api/v1/otp/claim.txt?phone_number=...`（或 `?device_id=...`），`Authorization: Bearer ...` 使用同一个脚本 API 令牌。服务端按精确优先、兜底其次和入库时间倒序原子领取最新匹配记录，返回 `code`、`otp_id`、`message_id`、`device_id`、`sim_slot`、`created_at`、`expires_at`。
-5. `phone_number`、`device_id`、`sim_slot` 至少传一个（都不传返回 `422 phone_number_required`）；`sender` 和 `keyword` 是可选的不区分大小写包含匹配筛选条件。没有可用记录时返回 `404 otp_not_available`。
+2. 正常取码使用 `/api/v1/ws/otp`：先发送 `{"type":"auth","token":"脚本 API 令牌"}`，再发送 `{"type":"subscribe","phone_number":"+8613800138000"}`（`phone_number` 必填；`device_id`、`sim_slot`、`sender`、`keyword` 为可选附加筛选）。平台只推送订阅后新产生并匹配的验证码，不发送短信正文。
+3. **按手机号匹配规则（手机号必填 + 精确优先 + 绑定设备模式三兜底）**：
+   - **流程闭环**：脚本用号码 A 提交上游 → 上游给号码 A 下发短信 → 手机（含模式三）收到后连同设备 ID（`device_id`）一起上报平台 → 脚本向平台传 `phone_number=A` 取码。平台先用号码 A 在「设备 SIM 绑定手机号」（`device_sim_profiles`）里查出绑定在哪台设备上，再取这台设备收到的验证码。
+   - **第一优先（精确匹配）**：短信已识别出接收手机号时，严格按 `receiving_phone == phone_number` 匹配；卡 2 已识别号码的验证码绝不会推给卡 1 的脚本。
+   - **第二优先（模式三「未设置」兜底）**：当精确池当前没有可领取的码时，平台自动从**绑定了该 `phone_number` 的设备**中取**最新一条接收号码为「未设置」的验证码**推送给脚本或供领取。解决模式三分不清卡槽导致一直「待领取」的问题。其他没绑定该号码设备上的「未设置」短信不会被领走。
+   - **隔离边界**：语音通话转写记录（`source=voice_call`）保持严格卡槽隔离、不参与跨卡槽兜底。
+4. 断线重连后可调用 `POST /api/v1/otp/claim`（JSON：`{"phone_number":"..."}`，可选 `device_id`、`sim_slot`、`sender`、`keyword`）或 `GET /api/v1/otp/claim.txt?phone_number=...` 补取，`Authorization: Bearer ...` 使用同一个脚本 API 令牌。返回 `code`、`otp_id`、`message_id`、`device_id`、`sim_slot`、`created_at`、`expires_at`。
+5. `phone_number` 为必填参数（缺失或空字符串返回 `422 phone_number_required`）；`device_id`、`sim_slot`、`sender` 和 `keyword` 是可选附加筛选条件（`sender`、`keyword` 不区分大小写包含匹配）。没有可用记录时返回 `404 otp_not_available`。
 6. 更旧但仍有效的 OTP 不会因领取最新一条而被批量删除，所以脚本不能持续轮询 Claim。在线时保持 WebSocket；断线恢复只 Claim 一次，并由客户端按 `otp_id`/`created_at` 去重过滤。
 7. 可用 OTP 到期立即清理；成功领取的 OTP 保留 24 小时后清理。无论 WebSocket 成功投递还是 HTTP Claim 成功，平台都会自动把该取码记录标为「已领取（已消耗）」并把来源短信标为「已读」，无需脚本额外回执或 ACK 接口，后台「消息」与「取码记录」约 2 秒内同步显示。
 8. WebSocket 首帧认证和首次手机号订阅分别有 10 秒超时；订阅后 3 分钟没有客户端活动会自动断开。每条控制帧限制为 8 KiB，只允许一次订阅，客户端应在 3 分钟内发送应用层 `{"type":"ping"}` 保持连接；仓库中的合宙和 Python 客户端默认每 25 秒发送一次。
 9. 连续使用无效脚本令牌的同一 IP 达到 5 次后会暂时锁定脚本认证；快捷指令、Android 和 Root 的设备上报认证不经过这个脚本令牌锁定。
+
+### 1.2.16 全链路取码与上报提速
+
+- **SIM 绑定手机号反查索引化**：`device_sim_profiles.phone_lookup_hash`（迁移 `0013` 自动回填）+ 2 秒进程内短缓存，反查从「全表 AES 解密逐行比对」变为索引直查（热缓存命中约 **0.01ms**）。
+- **数据库原子抢占、去进程全局锁**：HTTP `claim` 与 WS `reserve_otp_delivery` 不再持有 `self.lock` 和 `BEGIN IMMEDIATE` 长事务；按消息入库时间索引取最近候选 → 仅按需解密字段 → 单条条件 `UPDATE otps SET status=... WHERE status='available'` 原子抢占（跨进程、跨实例也只交付一次）。
+- **SQLite WAL 并发读写 + 同号码分片锁**：SQLite 开启 WAL，网页 2 秒轮询不再阻塞短信上报入库；同一手机号并发领取本地分片排队，避免多线程抢同一批候选空转。
+- **去掉热路径全库清理与重复查库**：列表查询用 SQL 过期过滤替代每次全表 `DELETE`（物理清理由后台周期执行且非阻塞）；取码记录列表只取最近 500 条；`store.ingest` 直接在内存构造 OTP 推送事件，不再回库二次解密。
+- **采集端 `1.0.41 (42)` 发送提速**：新到内存短信直接优先并发发 HTTP，不再先发前查询解密最多 128 条本地积压队列；模式三通知的卡槽线索与 SIM 名称匹配移到后台线程并加 15 秒短缓存。
 | `POST` | `/api/v1/admin/retention/run` | `X-Admin-Token` | 立即执行保留清理 |
 
 所有错误统一为 `{"error":{"code":"...","message":"..."}}`。设备密钥和 API Client Token 只在创建或轮换响应中显示一次，不会出现在列表接口。

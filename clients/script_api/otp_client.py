@@ -20,10 +20,19 @@ def _with_path(base_url: str, path: str) -> str:
 
 
 def _normalize_phone(phone_number: str) -> str:
-    digits = "".join(character for character in phone_number if character.isdigit())
+    stripped = phone_number.strip()
+    if not stripped or len(stripped) > 64:
+        raise ValueError("phone_number is invalid")
+    digits = "".join(character for character in stripped if character.isdigit())
     if not digits:
         raise ValueError("phone_number must contain digits")
-    return ("+" if phone_number.strip().startswith("+") else "") + digits
+    if stripped.startswith("+1") and len(digits) == 11:
+        return "+" + digits
+    if len(digits) == 11 and digits.startswith("1"):
+        return "+86" + digits
+    if len(digits) == 13 and digits.startswith("86") and digits[2] == "1":
+        return "+" + digits
+    return ("+" if stripped.startswith("+") else "") + digits
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,11 +56,11 @@ class ScriptApiClient:
         keyword: str | None = None,
         sim_slot: int | None = None,
     ) -> None:
-        if not (phone_number and phone_number.strip()) and not device_id and sim_slot is None:
-            raise ValueError("phone_number, device_id or sim_slot is required")
+        if not (phone_number and phone_number.strip()):
+            raise ValueError("phone_number is required")
         self.base_url = base_url.rstrip("/")
         self.script_api_token = script_api_token
-        self.phone_number = _normalize_phone(phone_number) if phone_number else None
+        self.phone_number = _normalize_phone(phone_number)
         self.device_id = device_id
         self.sender = sender
         self.keyword = keyword

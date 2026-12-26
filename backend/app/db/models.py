@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     String,
@@ -103,6 +104,7 @@ class DeviceSimProfileModel(Base):
     phone_number_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     phone_number_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     phone_number_key_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    phone_lookup_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     carrier_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
     source: Mapped[str] = mapped_column(String(16), nullable=False, default="manual")
     updated_at: Mapped[datetime] = mapped_column(
@@ -114,6 +116,8 @@ class MessageModel(Base):
     __tablename__ = "messages"
     __table_args__ = (
         UniqueConstraint("device_id", "client_message_id", name="uq_device_client_message"),
+        Index("ix_messages_phone_created", "receiving_phone_lookup_hash", "created_at"),
+        Index("ix_messages_device_created", "device_id", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -150,6 +154,9 @@ class MessageModel(Base):
 
 class OtpModel(Base):
     __tablename__ = "otps"
+    __table_args__ = (
+        Index("ix_otps_status_expires_created", "status", "expires_at", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     message_id: Mapped[str] = mapped_column(
@@ -162,7 +169,7 @@ class OtpModel(Base):
     status: Mapped[str] = mapped_column(String(16), default="available", index=True)
     delivery_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
 class ApiClientModel(Base):

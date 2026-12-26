@@ -28,9 +28,9 @@ class OtpSubscription:
         normalized_phone = None
         if self.phone_number is not None and str(self.phone_number).strip():
             normalized_phone = normalize_phone_number(str(self.phone_number))
+        if normalized_phone is None:
+            raise ValueError("phone_number is required")
         object.__setattr__(self, "phone_number", normalized_phone)
-        if normalized_phone is None and self.device_id is None and self.sim_slot is None:
-            raise ValueError("phone_number, device_id or sim_slot is required")
         if self.device_id is not None and str(self.device_id).strip():
             object.__setattr__(self, "device_id", str(self.device_id).strip())
         else:
@@ -66,16 +66,16 @@ class OtpSubscription:
                 if event_phone != self.phone_number:
                     return False
             elif raw_phone is None:
-                # 未设置（卡槽未知）的兜底匹配：纯内存判断，由 broker 预先在 worker 线程查好设备绑定列表。
+                # 未设置（卡槽未知）的兜底匹配：必须属于绑定了该 phone_number 的设备。
                 # 语音通话转写不参与跨卡槽兜底，避免把卡2的语音验证码推给卡1脚本。
                 if event.get("source") == "voice_call":
                     return False
                 device_id = event.get("device_id")
                 if device_id is None:
                     return False
-                if self.device_id is None:
-                    if bound_device_ids is None or str(device_id) not in bound_device_ids:
-                        return False
+                # 无论是否显式传了 device_id，都要求设备确实绑定了该手机号，防止串号。
+                if bound_device_ids is None or str(device_id) not in bound_device_ids:
+                    return False
             else:
                 return False
         if self.sim_slot is not None and event.get("sim_slot") != self.sim_slot:
@@ -168,11 +168,7 @@ class OtpWebSocketBroker:
         for connection in connections:
             sub = connection.subscription
             bound_ids: frozenset[str] | None = None
-            if (
-                sub.phone_number is not None
-                and sub.device_id is None
-                and event.get("phone_number") is None
-            ):
+            if sub.phone_number is not None and event.get("phone_number") is None:
                 if sub.phone_number not in bound_cache:
                     bound_cache[sub.phone_number] = await asyncio.to_thread(
                         store.bound_device_ids_for_phone, sub.phone_number

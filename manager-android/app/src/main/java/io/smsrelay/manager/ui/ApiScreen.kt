@@ -31,7 +31,8 @@ class ApiScreen(private val context: Context) {
             Endpoint("设备指令轮询", baseUrl.http("/api/v1/devices/{device_id}/commands/pending"), R.drawable.ic_send),
             Endpoint("管理员消息", baseUrl.http("/api/v1/admin/messages"), R.drawable.ic_message),
             Endpoint("实时短信 WebSocket", baseUrl.webSocket("/api/v1/ws/admin/messages"), R.drawable.ic_api),
-            Endpoint("OTP Claim", baseUrl.http("/api/v1/otp/claim"), R.drawable.ic_key),
+            Endpoint("OTP Claim（JSON 取码）", baseUrl.http("/api/v1/otp/claim"), R.drawable.ic_key),
+            Endpoint("OTP Claim 纯文本", baseUrl.http("/api/v1/otp/claim.txt"), R.drawable.ic_key),
             Endpoint("OTP WebSocket", baseUrl.webSocket("/api/v1/ws/otp"), R.drawable.ic_key),
         )
         endpoints.forEachIndexed { index, endpoint ->
@@ -54,6 +55,38 @@ class ApiScreen(private val context: Context) {
             )
         }
         addCardTo(root, endpointsCard)
+
+        val guideCard = sectionCard(
+            context,
+            "取码参数与模式三兜底说明",
+            iconRes = R.drawable.ic_key,
+            subtitle = "点击任意示例一键复制，把示例中的手机号/UUID/令牌换成你的即可",
+        )
+        val examples = ApiDocExamples.examples(baseUrl.http("/"))
+        examples.forEachIndexed { index, item ->
+            if (index > 0) guideCard.addView(cardDivider(context))
+            val copyBtn = compactButton(context, "复制") { onCopy(item.copyText) }.apply {
+                contentDescription = "复制${item.label}"
+                layoutParams = LinearLayout.LayoutParams(context.dp(64), context.dp(40))
+            }
+            guideCard.addMatch(
+                iconRow(
+                    context,
+                    R.drawable.ic_key,
+                    item.label,
+                    item.subtitle + "\n" + item.copyText,
+                    rightView = copyBtn,
+                    iconTintHex = UiColors.PRIMARY,
+                    onClick = { onCopy(item.copyText) },
+                ),
+                topMarginDp = 0,
+            )
+        }
+        guideCard.addMatch(
+            noticeBox(context, ApiDocExamples.RULES_SUMMARY, BadgeTone.BLUE),
+            topMarginDp = 10,
+        )
+        addCardTo(root, guideCard)
 
         val tokenCard = sectionCard(
             context,

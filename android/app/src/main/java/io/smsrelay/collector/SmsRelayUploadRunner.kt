@@ -241,21 +241,36 @@ object SmsRelayUploadRunner {
             memoryItems.add(item)
         }
 
-        val pendingEntities = runCatching { repository.pending(MAX_ITEMS_PER_PASS * 2) }.getOrDefault(emptyList())
-        val batch = UploadBatchPlanner.plan(
-            memoryItems = memoryItems,
-            pendingEntities = pendingEntities,
-            toPayload = { entity -> repository.toPayload(entity) },
-            onInvalidEntity = { entity -> runCatching { repository.markPermanentFailure(entity, "local_decryption_failed") } },
-            limit = MAX_ITEMS_PER_PASS,
-        )
-
-        // Requeue any excess memory items beyond the batch cap so they are not lost.
-        val plannedIds = batch.mapTo(HashSet()) { it.payload.clientMessageId }
-        for (item in memoryItems) {
-            if (item.payload.clientMessageId !in plannedIds) {
-                ImmediateUploadPayloadStore.requeue(item)
+        // Fast lane: brand-new memory items are dispatched straight to HTTP without first
+        // querying and AES-decrypting up to 128 historical DB rows. Pending DB backlog is
+        // drained immediately in the next round of triggerInternal / runOnce.
+        val batch: List<PlannedUploadItem>
+        if (memoryItems.isNotEmpty()) {
+            batch = UploadBatchPlanner.plan(
+                memoryItems = memoryItems,
+                pendingEntities = emptyList(),
+                toPayload = { null },
+                limit = MAX_ITEMS_PER_PASS,
+            )
+            val plannedIds = batch.mapTo(HashSet()) { it.payload.clientMessageId }
+            for (item in memoryItems) {
+                if (item.payload.clientMessageId !in plannedIds) {
+                    ImmediateUploadPayloadStore.requeue(item)
+                }
             }
+        } else {
+            val pendingEntities = runCatching {
+                repository.pending(MAX_ITEMS_PER_PASS * 2)
+            }.getOrDefault(emptyList())
+            batch = UploadBatchPlanner.plan(
+                memoryItems = emptyList(),
+                pendingEntities = pendingEntities,
+                toPayload = { entity -> repository.toPayload(entity) },
+                onInvalidEntity = { entity ->
+                    runCatching { repository.markPermanentFailure(entity, "local_decryption_failed") }
+                },
+                limit = MAX_ITEMS_PER_PASS,
+            )
         }
 
         if (batch.isEmpty()) return@withLock RunResult.Success

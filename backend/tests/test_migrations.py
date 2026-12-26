@@ -50,6 +50,7 @@ def test_upgrade_head_creates_expected_schema(tmp_path: Path, monkeypatch: pytes
         "phone_number_nonce",
         "phone_number_ciphertext",
         "phone_number_key_version",
+        "phone_lookup_hash",
         "carrier_name",
         "source",
         "updated_at",
@@ -65,7 +66,8 @@ def test_upgrade_head_creates_expected_schema(tmp_path: Path, monkeypatch: pytes
         "slot_index",
     ]
     assert inspector.get_unique_constraints("device_sim_profiles") == []
-    assert inspector.get_indexes("device_sim_profiles") == []
+    sim_indexes = {index["name"] for index in inspector.get_indexes("device_sim_profiles")}
+    assert "ix_device_sim_profiles_phone_lookup_hash" in sim_indexes
     message_columns = {column["name"]: column for column in inspector.get_columns("messages")}
     assert {
         "receiving_phone_lookup_hash",

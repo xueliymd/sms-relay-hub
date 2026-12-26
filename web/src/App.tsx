@@ -1132,6 +1132,7 @@ export default function App() {
                 </div>
                 <p>只用于外部脚本取码；设备上报仍由手机模块使用设备鉴权密钥完成。</p>
                 <p className="credential-help">手机号填写规则：脚本传中国大陆 11 位手机号即可，例如 <code>13800138000</code>；平台内部会统一保存为 <code>+8613800138000</code>，三种写法可互相匹配。</p>
+                <p className="credential-help">匹配规则（<code>phone_number</code> 手机号必填）：平台先精确匹配已识别号码的短信；精确池为空时（如模式三「未设置」），自动用手机号反查<strong>绑定了该号码的设备</strong>，取这台设备最新一条验证码推给脚本。</p>
                 <div className="api-contract-row">
                   <code>{window.location.origin}/api/v1/otp/claim.txt?phone_number=%2B8613800138000</code>
                   <span>返回纯文本取码</span>
@@ -1146,6 +1147,7 @@ export default function App() {
                 </div>
                 <code className="api-contract-header">Authorization: Bearer {apiClientToken ?? "&lt;脚本 API 令牌&gt;"}</code>
                 <code className="api-contract-header">POST JSON: {'{"phone_number":"+8613800138000","sender":"1069","keyword":"验证码"}'}</code>
+                <code className="api-contract-header">GET 纯文本（带发件人筛选）: {window.location.origin}/api/v1/otp/claim.txt?phone_number=%2B8613800138000&sender=1069</code>
                 <p className="api-contract-example">
                   合宙 724 等外部脚本优先连接 WebSocket 等待推送；服务端只推送订阅手机号的新取码事件，不发送短信正文。WS 成功投递后平台自动消耗，无需回调，也不要再用 Claim 确认同一码。脚本 API 令牌只用于 WebSocket 鉴权和断线后的 HTTP Claim 补取；没有新码时 Claim 返回 404，不会返回已领取或已过期记录。
                 </p>
@@ -1678,54 +1680,89 @@ function DeviceTutorial({ onClose, releases }: { onClose: () => void; releases: 
 }
 
 function ApiTutorial() {
+  const wsUrl = window.location.origin.replace(/^http/, "ws");
   return (
     <div className="tutorial-content">
-      <p className="tutorial-lead">脚本取码只用两个接口：WebSocket 负责实时推送新验证码，HTTP Claim 只在断线重连后补取一次。两者共用同一个脚本 API 令牌。</p>
-      <p className="tutorial-result">平台 1.1.2 起，WS 发送成功即自动标记已领取并消耗；HTTP Claim 成功同样消耗。无需 ACK、回调或第三方提交结果，同一码只交付一个领取端。收到 WS 验证码后直接使用，不要再 Claim 确认。</p>
-      <div className="tutorial-warning">脚本 API 令牌只用于取码，不能填进手机应用或 Root 模块（设备上报用的是设备鉴权密钥）。手机号按中国大陆 11 位填写即可，平台内部统一保存为 <code>+86</code> 开头的 E.164 形式。</div>
+      <p className="tutorial-lead">脚本取码只用两个接口：WebSocket（/ws/otp）负责实时推送新验证码，HTTP Claim（/otp/claim、/otp/claim.txt）用于断线补取或主动领取最新一条并立即消耗。两者共用同一个脚本 API 令牌。</p>
+      <p className="tutorial-result">WS 成功投递或 HTTP Claim 成功后，平台都会自动把取码记录标记为「已领取（已消耗）」并把来源短信标为「已读」，无需 ACK 或回调；后台「消息」与「取码记录」约 2 秒内自动同步。收到 WS 验证码后直接使用，不要再 Claim 同一码。</p>
+      <div className="tutorial-warning">脚本 API 令牌只用于取码，不能填进手机应用或 Root 模块。<strong>手机号 <code>phone_number</code> 为必填项</strong>：脚本不需要传设备 ID，平台会自动根据手机号反查绑定的设备。手机号按中国大陆 11 位填写即可，平台内部统一保存为 <code>+86</code> 开头的 E.164 形式。</div>
+
+      <section className="tutorial-section" aria-labelledby="api-match-title">
+        <h3 id="api-match-title">0. 手机号匹配流程与「模式三 / 未设置」兜底</h3>
+        <ol>
+          <li><strong>脚本用号码 A 触发上游</strong>：脚本拿手机号 A 去上游提交任务/商品，上游给号码 A 下发短信。</li>
+          <li><strong>手机上报到平台（带设备 ID）</strong>：手机收到短信后，采集端把「短信内容 + 本机 <code>device_id</code>」上报平台。模式三（纯通知直收）有时认不出卡槽，此时短信在平台的「接收号码」显示为「未设置」，但<strong>平台明确知道它是哪台设备上报的</strong>。</li>
+          <li><strong>脚本传手机号 A 取码</strong>：脚本调 <code>/ws/otp</code> 或 <code>/otp/claim</code> 传 <code>phone_number=A</code>（必填，不用传 <code>device_id</code>）。</li>
+          <li><strong>平台反查绑定设备并取码</strong>：平台先查「设备 SIM 绑定手机号」表，找到绑定了手机号 A 的设备；然后从这些设备的短信里按下面两级挑：
+            <ul>
+              <li><strong>第一优先 · 精确手机号匹配</strong>：已识别出接收号码等于 A 的短信，严格按手机号匹配；卡 2 已识别号码的验证码绝不会发给卡 1 的脚本。</li>
+              <li><strong>第二优先 · 绑定设备「未设置」兜底</strong>：精确池为空时，从<strong>绑定了 A 的设备</strong>中取<strong>最新一条「未设置」的验证码短信</strong>交付给脚本。其他没绑定 A 的设备上的「未设置」短信不会被误取。</li>
+            </ul>
+          </li>
+          <li><strong>自动消耗</strong>：交付成功后，平台把这条取码记录标为「已领取」，短信标为「已读」，不会重复发码。</li>
+        </ol>
+        <p className="tutorial-note"><strong>使用建议</strong>：① 必须先在后台「设备 → SIM 绑定」给该设备保存手机号 A；② 一台模式三手机最好同时只跑一个号码的任务（若卡1卡2同时跑且都是未设置，通知本身不含卡槽无法区分）；③ 若知道上游发件人或正文特征，订阅时附加 <code>sender</code> 或 <code>keyword</code> 筛选可进一步防串号；④ 语音通话识别记录（<code>source=voice_call</code>）严格按卡槽隔离、不参与跨卡槽兜底。</p>
+      </section>
+
       <section className="tutorial-section" aria-labelledby="api-ws-title">
         <h3 id="api-ws-title">1. WebSocket 实时取码</h3>
-        <p className="tutorial-note">连接地址 <code>{window.location.origin.replace(/^http/, "ws")}/api/v1/ws/otp</code>（就是当前后台域名，HTTPS 站点自动是 <code>wss://</code>）。不要自己拼服务端应用端口，对外只发布反向代理端口。连接后必须按顺序发两帧：先鉴权，再订阅。</p>
+        <p className="tutorial-note">连接地址 <code>{wsUrl}/api/v1/ws/otp</code>（就是当前后台域名，HTTPS 站点自动是 <code>wss://</code>）。不要自己拼服务端应用端口，对外只发布反向代理端口。连接后必须按顺序发两帧：先鉴权，再订阅。</p>
         <ol>
           <li><strong>鉴权帧</strong>：连接建立后 10 秒内发送，服务端回 <code>{"{"}"type":"auth_ok"{"}"}</code>。</li>
-          <li><strong>订阅帧</strong>：鉴权成功后 10 秒内发送，服务端回 <code>subscribed</code> 并带上规范化后的手机号。</li>
-          <li><strong>等待推送</strong>：平台收到新短信并解析出验证码后立即推送；一条连接只允许一个订阅。</li>
-          <li><strong>自动消耗</strong>：同一码只选一个匹配订阅；发送失败或没有匹配订阅不算领取，原有效期不延长。</li>
-          <li><strong>保活</strong>：空闲 3 分钟会被关闭，期间发 <code>{"{"}"type":"ping"{"}"}</code> 可续期，服务端回 <code>pong</code>。</li>
+          <li><strong>订阅帧</strong>：鉴权成功后 10 秒内发送，必须带 <code>phone_number</code>，可选 <code>device_id</code> / <code>sim_slot</code> / <code>sender</code> / <code>keyword</code>，服务端回 <code>subscribed</code>。</li>
+          <li><strong>等待推送</strong>：平台收到新短信并解析出验证码后，按「精确手机号优先 → 绑定设备未设置兜底」匹配推送；一条连接只允许一个订阅。</li>
+          <li><strong>自动消耗</strong>：同一码只选一个匹配订阅并立即标记为已领取；发送失败或没有匹配订阅不算领取，原有效期不延长。</li>
+          <li><strong>保活</strong>：空闲 3 分钟会被关闭，建议每 25 秒发 <code>{"{"}"type":"ping"{"}"}</code>，服务端回 <code>pong</code>。</li>
         </ol>
       </section>
-      <p className="tutorial-note">这里的“已领取”表示服务器完成发送，不代表脚本已完成业务处理。无应用层 ACK 时，异常断网存在送达不确定窗口；第三方提交成功与否不回写取码状态。崩溃中断的“投递中”记录不自动重发，到原有效期后清理。</p>
       <pre className="tutorial-code"><code>{[
           '// 1. 鉴权帧',
           '{"type":"auth","token":"srh_api_你的令牌"}',
           '',
-          '// 2. 订阅帧（phone_number 必填，其余可选）',
-          '{"type":"subscribe","phone_number":"13800138000","sender":"","keyword":""}',
+          '// 2A. 订阅帧：按手机号（必填，精确优先 + 绑定设备未设置兜底）',
+          '{"type":"subscribe","phone_number":"13800138000"}',
           '',
-          '// 3. 服务端推送（新验证码到达时）',
+          '// 2B. 订阅帧：手机号 + 可选发件人/关键词过滤（进一步防串号）',
+          '{"type":"subscribe","phone_number":"13800138000","sender":"阿里巴巴","keyword":"验证码"}',
+          '',
+          '// 3. 保活帧（每 25 秒一次，3 分钟无活动会断开）',
+          '{"type":"ping"}',
+          '',
+          '// 4. 服务端推送（新验证码到达时）',
           '{"type":"otp","otp_id":"...","message_id":"...","code":"583142",',
-          ' "phone_number":"+8613800138000","sender":"10687346...",',
-          ' "created_at":"...","received_at":"...","expires_at":"..."}',
+          ' "phone_number":"+8613800138000","device_id":"来源设备UUID","sim_slot":0,',
+          ' "sender":"10687346...","created_at":"...","received_at":"...","expires_at":"..."}',
         ].join("\n")}</code></pre>
+
       <section className="tutorial-section" aria-labelledby="api-claim-title">
-        <h3 id="api-claim-title">2. HTTP Claim 补取</h3>
-        <p className="tutorial-note">仅在 WS 断线重连后调用一次，取回断线期间产生的最新验证码。正常连接期间不需要调用。</p>
+        <h3 id="api-claim-title">2. HTTP Claim 领取最新一条（JSON / 纯文本）</h3>
+        <p className="tutorial-note">传手机号（必填），服务端按「精确手机号优先 → 绑定设备未设置兜底 → 入库时间倒序」原子领取最新一条，领到即标记已领取并标已读；断线重连补取也用它。</p>
         <ol>
-          <li><code>POST /api/v1/otp/claim</code>，请求头 <code>Authorization: Bearer 你的令牌</code>。</li>
-          <li>请求体 JSON：<code>{"{"}"phone_number":"13800138000"{"}"}</code>；可选加 <code>sender</code> 和 <code>keyword</code> 筛选。</li>
-          <li>返回 200 + <code>{"{"}"code":"583142","otp_id":"...","expires_at":"..."{"}"}</code>。</li>
-          <li>没有可用验证码时返回 404，继续保持 WebSocket 等待即可。</li>
+          <li><code>POST /api/v1/otp/claim</code>，请求头 <code>Authorization: Bearer 你的令牌</code>、<code>Content-Type: application/json</code>。</li>
+          <li>请求体 JSON（必填 <code>phone_number</code>，其余可选）：<code>{"{"}"phone_number":"13800138000"{"}"}</code> 或 <code>{"{"}"phone_number":"13800138000","sender":"阿里巴巴","keyword":"验证码"{"}"}</code>。</li>
+          <li>返回 200 + <code>{"{"}"code":"583142","otp_id":"...","message_id":"...","device_id":"...","sim_slot":0,"expires_at":"..."{"}"}</code>。</li>
+          <li>纯文本接口：<code>GET /api/v1/otp/claim.txt?phone_number=13800138000</code>（可选加 <code>&amp;sender=阿里巴巴&amp;keyword=验证码</code>），请求头同样带 <code>Authorization: Bearer 你的令牌</code>，直接返回验证码数字。</li>
+          <li>缺少 <code>phone_number</code> 返回 422 <code>phone_number_required</code>；没有可领取记录返回 404 <code>otp_not_available</code>。</li>
         </ol>
-        <p className="tutorial-note">纯文本取码：<code>GET /api/v1/otp/claim.txt?phone_number=13800138000</code>，直接返回验证码数字。</p>
+        <pre className="tutorial-code"><code>{[
+          '# Python requests 示例（传手机号即可，平台自动定位绑定设备）',
+          'import requests',
+          `r = requests.post("${window.location.origin}/api/v1/otp/claim",`,
+          '    json={"phone_number": "13800138000"},',
+          '    headers={"Authorization": "Bearer srh_api_你的令牌"}, timeout=10)',
+          'if r.status_code == 200:',
+          '    print("拿到验证码:", r.json()["code"])',
+        ].join("\n")}</code></pre>
       </section>
+
       <section className="tutorial-section" aria-labelledby="api-py-title">
-        <h3 id="api-py-title">3. Python 脚本示例</h3>
+        <h3 id="api-py-title">3. Python WebSocket 完整示例（含 ping 保活）</h3>
         <pre className="tutorial-code"><code>{[
           'import asyncio, json, websockets',
           '',
           'TOKEN = "srh_api_你的令牌"',
           'PHONE = "13800138000"',
-          `WS_URL = "${window.location.origin.replace(/^http/, "ws")}/api/v1/ws/otp"`,
+          `WS_URL = "${wsUrl}/api/v1/ws/otp"`,
           '',
           'async def get_code():',
           '    async with websockets.connect(WS_URL) as ws:',
@@ -1737,21 +1774,25 @@ function ApiTutorial() {
           '        sub_resp = json.loads(await ws.recv())',
           '        assert sub_resp["type"] == "subscribed"',
           '',
-          '        # 等待平台推送新验证码（空闲 3 分钟会被关闭，这里限时 170 秒）',
-          '        otp_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=170))',
-          '        return otp_msg["code"]',
+          '        # 等待平台推送新验证码（3 分钟空闲会断开，这里每轮 ping 保活，限时 170 秒）',
+          '        while True:',
+          '            await ws.send(json.dumps({"type":"ping"}))',
+          '            frame = json.loads(await asyncio.wait_for(ws.recv(), timeout=170))',
+          '            if frame.get("type") == "otp":',
+          '                return frame["code"]',
           '',
           'code = asyncio.run(get_code())',
           'print("验证码:", code)',
         ].join("\n")}</code></pre>
       </section>
-      {/* API_DOC_END */}
+
       <section className="tutorial-section" aria-labelledby="api-err-title">
         <h3 id="api-err-title">4. 常见返回与排查</h3>
         <ul>
-          <li><strong>WS 立刻断开：</strong>令牌错误或已停用，重新创建脚本令牌。</li>
-          <li><strong>一直收不到推送：</strong>先在“消息”页确认短信已入库；再核对订阅手机号与消息的接收号码是否一致。</li>
-          <li><strong>Claim 返回 404：</strong>没有新的可用验证码。已领取或已过期的记录不会被回退，属正常。</li>
+          <li><strong>WS 立刻断开：</strong>令牌错误或已停用；或未带 <code>phone_number</code>（会收到 <code>invalid_subscription</code>）；或 10 秒内未发帧超时。</li>
+          <li><strong>模式三显示「未设置」收不到推送：</strong>确认后台「设备 → SIM 绑定」里已把该手机号 A 绑定到这台设备（未绑定时平台无法反查这台设备属于哪个号码）。绑定后新到的「未设置」短信会自动作为兜底推给订阅 A 的脚本。</li>
+          <li><strong>Claim 返回 404：</strong>没有新的可用验证码，或已经被 WS 投递消耗了。已领取或已过期的记录不会回退重发，属正常。</li>
+          <li><strong>Claim 返回 422：</strong>没传 <code>phone_number</code>，或 <code>device_id</code>/<code>sim_slot</code> 格式不合法。</li>
           <li><strong>验证码有效期：</strong>默认 10 分钟，过期后自动清理，脚本需在有效期内取码。</li>
         </ul>
       </section>
