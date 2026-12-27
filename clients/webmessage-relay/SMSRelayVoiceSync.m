@@ -1,4 +1,5 @@
 #import "SMSRelayVoiceSync.h"
+#import "SMSRelayWebMessageClient.h"
 
 #import <arpa/inet.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -9,12 +10,16 @@
 #import <unistd.h>
 
 static NSString *const kVoiceConfigPath = @"/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist";
-static NSString *const kVoicePolicyCachePath = @"/var/mobile/Library/Caches/com.smsrelay.voicepolicy.plist";
+static NSString *const kVoiceLegacyPolicyCachePath = @"/var/mobile/Library/Caches/com.smsrelay.voicepolicy.plist";
+static NSString *const kVoiceLegacyDiagMirrorPath = @"/var/mobile/Library/Caches/com.smsrelay.voiceanswer.log";
 static NSString *const kVoicePolicyEndpoint = @"/api/v1/devices/self/voice-policy";
 static NSString *const kVoiceIngestEndpoint = @"/api/v1/ingest/voice-call";
+static NSString *const kInCallContainerRoot = @"/var/mobile/Containers/Data/Application";
+static NSString *const kInCallBridgeRelative = @"Library/Phone/SMSRelay";
 static NSUInteger const kVoiceMaxConfigBytes = 16384;
 static NSUInteger const kVoiceMaxAudioBytes = 10 * 1024 * 1024;
-static NSTimeInterval const kVoiceSyncIntervalSeconds = 15.0;
+// 5s policy refresh so an opened voice window reaches InCallService quickly.
+static NSTimeInterval const kVoiceSyncIntervalSeconds = 5.0;
 
 static os_log_t SMSRelayVoiceLog(void) {
     static os_log_t log;
@@ -83,9 +88,40 @@ static NSDictionary *SMSRelayVoiceLoadConfig(void) {
     return @{@"base_url": base, @"token": token, @"extra_dirs": extraDirs};
 }
 
+// Locate InCallService's sandbox container home via MobileContainerManager metadata.
+// Cached for 60 seconds; InCallService's container UUID is stable on iOS 12.
+static NSString *SMSRelayInCallContainerHome(void) {
+    static NSString *cached = nil;
+    static NSTimeInterval cachedAt = 0;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (cached != nil && now - cachedAt < 60.0) {
+        struct stat st;
+        if (stat(cached.fileSystemRepresentation, &st) == 0) return cached;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:kInCallContainerRoot error:nil];
+    for (NSString *entry in entries) {
+        if ([entry isEqualToString:@"."] || [entry isEqualToString:@".."]) continue;
+        NSString *metaPath = [kInCallContainerRoot stringByAppendingPathComponent:entry];
+        metaPath = [metaPath stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+        if (![meta isKindOfClass:[NSDictionary class]]) continue;
+        if ([meta[@"MCMMetadataIdentifier"] isEqualToString:@"com.apple.InCallService"]) {
+            cached = [kInCallContainerRoot stringByAppendingPathComponent:entry];
+            cachedAt = now;
+            return cached;
+        }
+    }
+    return nil;
+}
+
+static NSString *SMSRelayVoiceBridgeDir(void) {
+    NSString *home = SMSRelayInCallContainerHome();
+    if (home == nil) return nil;
+    return [home stringByAppendingPathComponent:kInCallBridgeRelative];
+}
+
 static NSString *SMSRelayInferCaller(NSString *filename) {
-    // 本插件自动接听生成的文件名固定为 voice_<caller>_<epoch>.wav：
-    // 优先提取中间的 caller，避免把末尾的 10 位 epoch 时间戳误当成来电号码。
     if ([filename hasPrefix:@"voice_"]) {
         NSString *stem = [filename stringByDeletingPathExtension];
         NSString *rest = [stem substringFromIndex:6];
@@ -113,7 +149,6 @@ static NSString *SMSRelayInferCaller(NSString *filename) {
         if ((tok.length == 8 || tok.length == 14) && ([tok hasPrefix:@"202"] || [tok hasPrefix:@"201"])) {
             continue;
         }
-        // 跳过 10 位 Unix 秒时间戳（如 1798123456），避免当作主叫号码。
         if (tok.length == 10 && ([tok hasPrefix:@"1"] || [tok hasPrefix:@"2"])) {
             continue;
         }
@@ -122,7 +157,6 @@ static NSString *SMSRelayInferCaller(NSString *filename) {
     return @"未知来电";
 }
 
-// 与 SMSRelayVoiceAnswer.m 的号段/未知号码判断保持一致，用于第三方录音目录文件的筛选。
 static BOOL SMSRelayVoiceSyncCallerAllowed(NSDictionary *policy, NSString *caller) {
     NSString *cleaned = [caller stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (cleaned.length == 0 || [cleaned isEqualToString:@"未知来电"]) {
@@ -143,17 +177,15 @@ static BOOL SMSRelayVoiceSyncCallerAllowed(NSDictionary *policy, NSString *calle
     return NO;
 }
 
-// 窗口模式在窗口结束后只上传本插件自己的自动接听录音（窗口内来电可能刚过点挂断），
-// 不把同目录下其他私人录音/非窗口期通话录音一起传到平台。
-static BOOL SMSRelayVoiceShouldSyncFile(NSString *dir, NSString *name, NSTimeInterval mtime, NSDictionary *policy, NSTimeInterval now) {
+static BOOL SMSRelayVoiceShouldSyncFile(BOOL isOwnBridgeDir, NSString *name, NSTimeInterval mtime, NSDictionary *policy, NSTimeInterval now) {
     NSTimeInterval age = now - mtime;
+    // Wait at least 2s after last write so AVAudioRecorder's WAV header is finalized.
     if (age < 2.0 || age > 600.0) return NO;
     if (![policy[@"enabled"] boolValue]) return NO;
     NSString *mode = [policy[@"mode"] isKindOfClass:[NSString class]] ? policy[@"mode"] : @"window";
     if ([mode isEqualToString:@"off"]) return NO;
 
-    BOOL ownFile = [dir isEqualToString:@"/var/mobile/Documents/Recordings"] && [name hasPrefix:@"voice_"];
-    if (ownFile) return YES;
+    if (isOwnBridgeDir && [name hasPrefix:@"voice_"]) return YES;
 
     long long expiresEpoch = [policy[@"window_expires_epoch"] longLongValue];
     BOOL inWindowAtMtime = (expiresEpoch > 0 && mtime < (NSTimeInterval)expiresEpoch &&
@@ -165,9 +197,58 @@ static BOOL SMSRelayVoiceShouldSyncFile(NSString *dir, NSString *name, NSTimeInt
     return NO;
 }
 
-static void SMSRelayWritePolicyCache(NSDictionary *policy) {
-    if (![policy isKindOfClass:[NSDictionary class]]) return;
-    // Only non-secret routing fields are cached for InCallService (runs as mobile).
+static void SMSRelayWritePlist0644(NSDictionary *dict, NSString *path) {
+    NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:dict
+                                                                   format:NSPropertyListBinaryFormat_v1_0
+                                                                  options:0
+                                                                    error:nil];
+    if (plistData.length == 0) return;
+    NSData *existing = [NSData dataWithContentsOfFile:path];
+    if (existing != nil) {
+        id oldObj = [NSPropertyListSerialization propertyListWithData:existing options:NSPropertyListImmutable format:nil error:nil];
+        if ([oldObj isKindOfClass:[NSDictionary class]]) {
+            NSMutableDictionary *oldMutable = [(NSDictionary *)oldObj mutableCopy];
+            [oldMutable removeObjectForKey:@"updated_epoch"];
+            NSMutableDictionary *newMutable = [dict mutableCopy];
+            [newMutable removeObjectForKey:@"updated_epoch"];
+            if ([oldMutable isEqualToDictionary:newMutable]) {
+                // Policy unchanged: avoid rewriting flash every 5s; just ensure mode is readable.
+                struct stat st;
+                if (stat(path.fileSystemRepresentation, &st) == 0 && (st.st_mode & 0044) != 0044) {
+                    chmod(path.fileSystemRepresentation, 0644);
+                }
+                return;
+            }
+        }
+    }
+    NSString *tmpPath = [path stringByAppendingFormat:@".tmp.%d", getpid()];
+    unlink(tmpPath.fileSystemRepresentation);
+    int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    const uint8_t *bytes = plistData.bytes;
+    NSUInteger written = 0;
+    BOOL ok = YES;
+    while (written < plistData.length) {
+        ssize_t n = write(fd, bytes + written, plistData.length - written);
+        if (n <= 0) { ok = NO; break; }
+        written += (NSUInteger)n;
+    }
+    close(fd);
+    if (ok) {
+        // umask in launchd daemons is 077; explicit chmod is required so `mobile`
+        // (InCallService) can read policy.plist written by `root` (WebMessage).
+        chmod(tmpPath.fileSystemRepresentation, 0644);
+        if (rename(tmpPath.fileSystemRepresentation, path.fileSystemRepresentation) == 0) {
+            chmod(path.fileSystemRepresentation, 0644);
+        } else {
+            unlink(tmpPath.fileSystemRepresentation);
+        }
+    } else {
+        unlink(tmpPath.fileSystemRepresentation);
+    }
+}
+
+static NSDictionary *SMSRelayBuildSafePolicy(NSDictionary *policy) {
     NSMutableDictionary *safe = [NSMutableDictionary dictionary];
     safe[@"enabled"] = @([policy[@"enabled"] boolValue]);
     safe[@"mode"] = [policy[@"mode"] isKindOfClass:[NSString class]] ? policy[@"mode"] : @"window";
@@ -186,32 +267,38 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
     }
     safe[@"caller_prefixes"] = prefixes;
     safe[@"updated_epoch"] = @((long long)[[NSDate date] timeIntervalSince1970]);
+    return safe;
+}
 
-    NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:safe
-                                                                   format:NSPropertyListBinaryFormat_v1_0
-                                                                  options:0
-                                                                    error:nil];
-    if (plistData.length == 0) return;
-    NSString *tmpPath = [kVoicePolicyCachePath stringByAppendingString:@".tmp"];
-    int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-    if (fd < 0) return;
-    const uint8_t *bytes = plistData.bytes;
-    NSUInteger written = 0;
-    BOOL ok = YES;
-    while (written < plistData.length) {
-        ssize_t n = write(fd, bytes + written, plistData.length - written);
-        if (n <= 0) {
-            ok = NO;
-            break;
+static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
+    if (![policy isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *safe = SMSRelayBuildSafePolicy(policy);
+    SMSRelayWritePlist0644(safe, kVoiceLegacyPolicyCachePath);
+    NSString *bridge = SMSRelayVoiceBridgeDir();
+    if (bridge == nil) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:bridge withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @(0755)} error:nil];
+    chmod(bridge.fileSystemRepresentation, 0755);
+    NSString *target = [bridge stringByAppendingPathComponent:@"policy.plist"];
+    SMSRelayWritePlist0644(safe, target);
+
+    // Mirror sandboxed InCallService diag log to a convenient root-readable path.
+    NSString *sandboxLog = [bridge stringByAppendingPathComponent:@"voiceanswer.log"];
+    struct stat srcSt, dstSt;
+    if (stat(sandboxLog.fileSystemRepresentation, &srcSt) == 0 && srcSt.st_size > 0 && srcSt.st_size <= 512 * 1024) {
+        BOOL needCopy = YES;
+        if (stat(kVoiceLegacyDiagMirrorPath.fileSystemRepresentation, &dstSt) == 0 &&
+            dstSt.st_size == srcSt.st_size && dstSt.st_mtimespec.tv_sec >= srcSt.st_mtimespec.tv_sec) {
+            needCopy = NO;
         }
-        written += (NSUInteger)n;
-    }
-    fchmod(fd, 0644);
-    close(fd);
-    if (ok) {
-        rename(tmpPath.fileSystemRepresentation, kVoicePolicyCachePath.fileSystemRepresentation);
-    } else {
-        unlink(tmpPath.fileSystemRepresentation);
+        if (needCopy) {
+            NSData *logData = [NSData dataWithContentsOfFile:sandboxLog];
+            if (logData.length > 0) {
+                [logData writeToFile:kVoiceLegacyDiagMirrorPath atomically:YES];
+                chmod(kVoiceLegacyDiagMirrorPath.fileSystemRepresentation, 0644);
+            }
+        }
     }
 }
 
@@ -221,7 +308,6 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
 @property(nonatomic, strong) dispatch_source_t timer;
 @property(nonatomic, strong) NSMutableSet<NSString *> *uploadedKeys;
 @property(nonatomic, assign) BOOL started;
-@property(nonatomic, assign) BOOL policyEnabled;
 @end
 
 @implementation SMSRelayVoiceSync
@@ -244,7 +330,6 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
         cfg.URLCache = nil;
         cfg.HTTPCookieStorage = nil;
         cfg.HTTPShouldSetCookies = NO;
-        // 服务端本地模型最坏约 45s（若启用云端兜底再加约 25s），会话超时必须覆盖完整预算。
         cfg.timeoutIntervalForRequest = 115.0;
         cfg.timeoutIntervalForResource = 125.0;
         _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
@@ -259,9 +344,9 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
         dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.workQueue);
         dispatch_source_set_timer(
             t,
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
             (uint64_t)(kVoiceSyncIntervalSeconds * NSEC_PER_SEC),
-            (uint64_t)(2.0 * NSEC_PER_SEC)
+            (uint64_t)(1.0 * NSEC_PER_SEC)
         );
         __weak typeof(self) weakSelf = self;
         dispatch_source_set_event_handler(t, ^{
@@ -269,7 +354,7 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
         });
         self.timer = t;
         dispatch_resume(t);
-        os_log_info(SMSRelayVoiceLog(), "voice_sync_started");
+        os_log_info(SMSRelayVoiceLog(), "voice_sync_started_v024");
     });
 }
 
@@ -284,7 +369,8 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:policyURL];
     req.HTTPMethod = @"GET";
-    req.timeoutInterval = 10.0;
+    req.timeoutInterval = 6.0;
+    req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
     [req setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
 
@@ -297,14 +383,13 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
         id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         if (![obj isKindOfClass:[NSDictionary class]]) return;
         NSDictionary *policy = (NSDictionary *)obj;
-        SMSRelayWritePolicyCache(policy);
-        BOOL enabled = [policy[@"enabled"] boolValue];
-        dispatch_async(weakSelf.workQueue, ^{
-            weakSelf.policyEnabled = enabled;
-            if (enabled) {
+        // Always write policy to sandbox bridge first so window close / expiry takes effect promptly.
+        SMSRelayWritePolicyToBridge(policy);
+        if ([policy[@"enabled"] boolValue]) {
+            dispatch_async(weakSelf.workQueue, ^{
                 [weakSelf scanAndUploadRecordingsWithBaseURL:baseURL token:token extraDirs:extraDirs policy:policy];
-            }
-        });
+            });
+        }
     }];
     [task resume];
 }
@@ -313,6 +398,11 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
                                      token:(NSString *)token
                                  extraDirs:(NSArray<NSString *> *)extraDirs
                                     policy:(NSDictionary *)policy {
+    NSString *bridge = SMSRelayVoiceBridgeDir();
+    NSMutableArray<NSDictionary *> *targets = [NSMutableArray array];
+    if (bridge != nil) {
+        [targets addObject:@{@"dir": bridge, @"own": @YES}];
+    }
     NSMutableArray<NSString *> *dirs = [NSMutableArray arrayWithArray:extraDirs];
     [dirs addObjectsFromArray:@[
         @"/var/mobile/Documents/AudioRecorder",
@@ -322,6 +412,10 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
         @"/var/mobile/Documents/SuperRecorder",
         @"/var/mobile/Documents/Recordings",
     ]];
+    for (NSString *d in dirs) {
+        [targets addObject:@{@"dir": d, @"own": @NO}];
+    }
+
     NSSet<NSString *> *allowedExts = [NSSet setWithArray:@[@"m4a", @"wav", @"amr", @"caf", @"mp3", @"aac", @"ogg", @"opus"]];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -330,7 +424,9 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
         [self.uploadedKeys removeAllObjects];
     }
 
-    for (NSString *dir in dirs) {
+    for (NSDictionary *target in targets) {
+        NSString *dir = target[@"dir"];
+        BOOL isOwn = [target[@"own"] boolValue];
         BOOL isDir = NO;
         if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) continue;
         NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
@@ -341,7 +437,7 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
             struct stat st;
             if (lstat(fullPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) continue;
             if (st.st_size <= 1024 || st.st_size > (off_t)kVoiceMaxAudioBytes) continue;
-            if (!SMSRelayVoiceShouldSyncFile(dir, name, (NSTimeInterval)st.st_mtime, policy, now)) continue;
+            if (!SMSRelayVoiceShouldSyncFile(isOwn, name, (NSTimeInterval)st.st_mtime, policy, now)) continue;
             NSString *dedupKey = [NSString stringWithFormat:@"%@|%lld|%ld", fullPath, (long long)st.st_size, (long)st.st_mtime];
             if ([self.uploadedKeys containsObject:dedupKey]) continue;
             [self.uploadedKeys addObject:dedupKey];
@@ -370,9 +466,6 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
         [self.uploadedKeys removeObject:dedupKey];
         return;
     }
-    (void)size;
-    // 由音频内容 SHA-256 派生固定幂等键；配合 SortedKeys 序列化，重传请求体逐字节一致，
-    // 服务端超时重试只会命中 duplicate 去重，不会再生成第二条语音记录。
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(audioData.bytes, (CC_LONG)audioData.length, digest);
     char hexBuf[CC_SHA256_DIGEST_LENGTH * 2 + 1];
@@ -385,7 +478,17 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
     NSDate *modDate = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)mtime];
     NSISO8601DateFormatter *fmt = [[NSISO8601DateFormatter alloc] init];
     fmt.formatOptions = NSISO8601DateFormatWithInternetDateTime;
-    NSDictionary *payload = @{
+
+    // Attach this device's SIM phone number so platform _resolve_receiving_identity
+    // binds the voice message (and its OTP) to the receiving line for phone_number claim.
+    NSMutableDictionary *meta = [@{@"capture_mode": @"ios_webmessage_ics"} mutableCopy];
+    NSDictionary *sim = [[SMSRelayWebMessageClient sharedClient] simInfoSnapshot];
+    if ([sim isKindOfClass:[NSDictionary class]]) {
+        if ([sim[@"phone_number"] isKindOfClass:[NSString class]]) meta[@"phone_number"] = sim[@"phone_number"];
+        if ([sim[@"carrier_name"] isKindOfClass:[NSString class]]) meta[@"carrier_name"] = sim[@"carrier_name"];
+    }
+
+    NSMutableDictionary *payload = [@{
         @"schema_version": @(1),
         @"client_message_id": idemKey,
         @"sender": caller,
@@ -393,8 +496,14 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
         @"audio_format": ext,
         @"audio_filename": filename,
         @"audio_base64": [audioData base64EncodedStringWithOptions:0],
-        @"metadata": @{@"capture_mode": @"ios_webmessage"},
-    };
+        @"sim_slot": @0,
+        @"metadata": meta,
+    } mutableCopy];
+    if ([ext isEqualToString:@"wav"] && size > 44) {
+        // 16kHz * 16-bit * mono = 32000 bytes/sec
+        payload[@"duration_seconds"] = @(((double)size - 44.0) / 32000.0);
+    }
+
     NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingSortedKeys error:nil];
     NSURL *endpoint = [NSURL URLWithString:[baseURL stringByAppendingString:kVoiceIngestEndpoint]];
     if (body.length == 0 || endpoint == nil) {
@@ -422,7 +531,7 @@ static void SMSRelayWritePolicyCache(NSDictionary *policy) {
             os_log_error(SMSRelayVoiceLog(), "voice_upload_failed status=%{public}ld", (long)status);
             return;
         }
-        os_log_info(SMSRelayVoiceLog(), "voice_upload_accepted");
+        os_log_info(SMSRelayVoiceLog(), "voice_upload_accepted status=%{public}ld", (long)status);
     }];
     [task resume];
 }

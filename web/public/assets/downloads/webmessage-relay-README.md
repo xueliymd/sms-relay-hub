@@ -1,8 +1,18 @@
-# SMS Relay for WebMessage 0.2.3
+# SMS Relay for WebMessage 0.2.4
 
 面向 **iPhone 6 / iOS 12 / Chimera rootful 越狱**的独立伴生插件（含两个部分：注入官方 WebMessage 守护进程的短信上报组件，以及注入 `InCallService` 的策略自动接听/录音组件）。短信通过 HTTPS 主动提交到 SMS Relay Hub，不需要电脑常开、同一 Wi-Fi、隧道或 WebSocket 客户端。
 
 **验证边界：** 0.1.x 已在 iPhone 6 / iOS 12.5.8 / Chimera 核对安装、配置与新短信上报。0.2.0 起加入语音接听/上传；0.2.2 针对 0.2.1 在真机上暴露的“装完语音无反应 / 30 秒不挂断 / 重传产生重复记录”做了专项修复。原生编译、签名页哈希与安装脚本检查不等于所有机型通话内录效果已验收，请以本机一通真实来电验证。上游 WebMessage 注明支持 iOS 12–14，但作者说明 iOS 12 未充分测试。
+
+## 0.2.4 新增：修复 iOS 12 沙箱导致的自动接听/录音不生效
+
+- **根因（真机核实）**：`InCallService` 以 `mobile` 身份运行在苹果应用沙箱内（`com.apple.private.security.container-required=true`），它的系统 entitlements 明确允许读写的只有容器内 `/Library/Phone/` 等少数路径；旧版在容器外的 `/var/mobile/Library/Caches` 读策略/写日志、在 `/var/mobile/Documents/Recordings` 存录音都会被沙箱拒绝（静默失败、日志文件都建不出来）。
+- **容器内桥接目录**：0.2.4 改为在 `InCallService` 沙箱容器内的 `Library/Phone/SMSRelay/` 读写 `policy.plist`、`voiceanswer.log` 与 `voice_*.wav`；由无沙箱的 `WebMessage`（root）负责每 5 秒拉取平台最新语音策略写入该目录（显式 `0644` 权限），并扫描上传里面的录音。
+- **来电触发点补全**：不再只挂 `viewDidLoad`（iOS 12 `InCallService` 常驻挂起、控制器复用时不会重走 `viewDidLoad`），改挂 `PHAudioInterruptionController._callStatusChanged:`、`ICSApplicationDelegate.audioCallStatusChanged:`、`PHInCallRootViewController.updateCallControllerForCurrentState` / `callStateChangedNotification:` 等多入口，外加 1 秒心跳轮询兜底；同一通话按 UUID 幂等，不会重复接听。
+- **原生接听与挂断**：按本机 iOS 12.5 `InCallService` 二进制反汇编核对，接听走 `TUCallCenter answerCall:`，超时挂断走 `disconnectCall:withReason:`（reason=2），不再依赖 UI 按钮 action 数字。
+- **切免提与防回声消除**：通过 `TUCallCenter.routeController` 的 `routeForSpeakerEnable` / `pickRoute:` 切免提；录音音频会话**不使用** `VoiceChat` 模式（避免系统回声消除 AEC 把外放的对方播报声抹掉导致识别成“。”），优先 `Default`/`Measurement` + 本机麦克风。
+- **语音归属手机号**：上传录音时自动附带本机 SIM `phone_number` 与 `sim_slot=0`，平台自动把识别出的语音验证码归到本机绑定手机号下，脚本按手机号即可领取。
+- **诊断日志**：`InCallService` 每次加载 Hook 都会写一条 `hook_loaded`；策略不接听会写明原因（`policy_not_active` 等），方便直接判断是窗口没开还是权限/注入问题。
 
 ## 0.2.3 新增：SIM 手机号与运营商上报
 
@@ -23,7 +33,7 @@
 
 | 文件 | 从哪里取得 | 在 Filza 中怎么做 | 是否私密 |
 | --- | --- | --- | --- |
-| `com.smsrelay.webmessage_0.2.3_iphoneos-arm.deb` | 教程的“下载 WebMessage 伴生插件 .deb”或公开下载二维码 | 打开，点击“安装”；已有旧版时直接覆盖升级 | 包内没有你的 Token |
+| `com.smsrelay.webmessage_0.2.4_iphoneos-arm.deb` | 教程的“下载 WebMessage 伴生插件 .deb”或公开下载二维码 | 打开，点击“安装”；已有旧版时直接覆盖升级 | 包内没有你的 Token |
 | `com.smsrelay.webmessage.plist` | **后台添加 iOS WebMessage 设备后，点击“下载 WebMessage 配置”** | 复制到指定 Preferences 目录，设置权限，**不是点击安装** | 含该设备 Token，不能公开分享 |
 
 **手动 Filza 导入的就是第二行的 plist。** 它不是 deb，不是 IPA，也不是 mobileconfig。首次安装 deb 不会自动知道你的平台地址和 Token；先装插件，再导入自己的配置。已连接平台的旧版手机只升级 deb，不覆盖现有配置。
@@ -62,7 +72,7 @@
 
 1. 手机保持 Chimera 越狱状态。在 Sileo 添加官方源 <https://sgtaziz.github.io/repo>，安装 **WebMessage 0.6.2**，由 Sileo 处理 libmryipc、Substrate-compatible（Substitute）、OpenSSL、PreferenceLoader 等依赖。**不要用爱思助手安装 deb**（deb 不是 ipa）。
 2. 在“设置 → WebMessage”设一个独立、非空的访问密码（不是平台 Token），不要把官方 8180 端口映射到公网。
-3. 下载 `com.smsrelay.webmessage_0.2.3_iphoneos-arm.deb`，用 Filza 打开后点“安装”；或用 root OpenSSH 上传后执行 `dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.3_iphoneos-arm.deb`。本包是 **rootful / arm64 / 最低 iOS 12.0**，不适用于 rootless / RootHide。旧版直接覆盖升级，不要先卸载。
+3. 下载 `com.smsrelay.webmessage_0.2.4_iphoneos-arm.deb`，用 Filza 打开后点“安装”；或用 root OpenSSH 上传后执行 `dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.4_iphoneos-arm.deb`。本包是 **rootful / arm64 / 最低 iOS 12.0**，不适用于 rootless / RootHide。旧版直接覆盖升级，不要先卸载。
 4. 首次安装默认 `Enabled=false`、不上传历史短信。把后台下载的 `com.smsrelay.webmessage.plist` 导入 `/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist`，属主/组 `root:wheel`、权限 `0600`（导入后配置每次新事件读取，语音同步每 15 秒读取，无需再重装 deb）。
 5. 从 Chimera 的“注销（respring）”或 Sileo 的注销做一次桌面注销（**千万不要点“重启手机 / Reboot”——Chimera 半越狱整机重启会掉越狱，需要重新打开 Chimera 激活越狱**）。`postinst` 已经自动刷新 WebMessage 守护进程并给 `InCallService` 发了重载信号；做一次注销可确保 `InCallService` 与私有框架在干净状态下加载新 Hook。
 6. 验证：发一条新短信看平台“消息”页；再在平台“语音识别”页开启接听窗口（或配置号段策略），用另一部手机拨打本机号码测试自动接听、录音、30 秒自动挂断与识别结果。
@@ -102,7 +112,7 @@
 
 在**手机的 root OpenSSH 会话**执行（假定 deb 和 plist 已上传到 `/var/mobile/Documents`）：
 
-    dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.3_iphoneos-arm.deb
+    dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.4_iphoneos-arm.deb
 
     CONFIG=/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist
     if [ -L "$CONFIG" ]; then
@@ -139,7 +149,7 @@
 
 ### 以后自己在 Filza 改时间
 
-前提：Sileo / Filza 显示 **SMS Relay for WebMessage 0.1.1 或更高版本**（当前推荐 0.2.3）。旧 0.1.0 固定 180 秒写死在程序内。
+前提：Sileo / Filza 显示 **SMS Relay for WebMessage 0.1.1 或更高版本**（当前推荐 0.2.4）。旧 0.1.0 固定 180 秒写死在程序内。
 
 1. Filza 打开 `/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist`，在原 `<dict>` 内添加/修改：
    ```xml
@@ -149,7 +159,7 @@
    类型选**整数 / Integer**，允许 1–180（90 秒填 `90`，1 分钟填 `60`，3 分钟填 `180`）。缺字段或非法值回退 90 秒；要停短信转发把 `Enabled` 改为 `false`。
 2. 保持 `root:wheel`、`0600`，下条新短信起生效，不用重装、注销或重启，也不用更新服务器。已在重试中的短信不续期。
 
-安装后可看 `/var/mobile/Documents/sms-relay-webmessage-status.txt` 中的 `companion_version=0.2.3`、`daemon_reload=kickstart_ok` / `reload_ok`、`incall_service_refresh`（`term_sent` 表示已给正在运行的通话进程发重载信号，`not_running` 表示当前没有驻留、下次来电自然加载新版）。
+安装后可看 `/var/mobile/Documents/sms-relay-webmessage-status.txt` 中的 `companion_version=0.2.4`、`daemon_reload=kickstart_ok` / `reload_ok`、`incall_service_refresh`（`term_sent` 表示已给正在运行的通话进程发重载信号，`not_running` 表示当前没有驻留、下次来电自然加载新版）。
 
 ## 取码状态怎么判断
 
@@ -162,7 +172,7 @@
 
 - 401：设备 Token 无效/轮换/停用，重新下载该设备配置。422：请求字段或客户端类型不匹配。
 - 后台没有 iOS WebMessage 或接口 404：先更新服务器完整包。
-- 无短信上报：检查 `dpkg -s com.smsrelay.webmessage` 版本是否为 `0.2.2`、`launchctl list com.sgtaziz.webmessage`、配置权限与 `Enabled`。本插件不发心跳，“离线”只表示近期无上报。
+- 无短信上报：检查 `dpkg -s com.smsrelay.webmessage` 版本是否为 `0.2.4`、`launchctl list com.sgtaziz.webmessage`、配置权限与 `Enabled`。本插件不发心跳，“离线”只表示近期无上报。
 - 暂停：后台停用设备；或 Filza/Sileo 卸载 `com.smsrelay.webmessage`（只重载 WebMessage 与请求 InCallService 重载，不动其他插件）。配置会保留，不再使用应手动删除并在后台撤销 Token。
 - **再次提醒 Chimera 用户：注销/respring 不会掉越狱；重启整机（reboot）会掉半越狱，重启后必须重新打开 Chimera 重新越狱。**
 

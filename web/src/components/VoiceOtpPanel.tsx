@@ -316,7 +316,7 @@ export function VoiceOtpPanel({
         </div>
       </div>
       <p className="section-note">
-        来电录音由安卓采集端、Root 模块或 iOS WebMessage 0.2.2 伴生插件上传到平台，经本地按需子进程（空闲 0 MB 内存）或云端中文 ASR 识别后，直接进入现有消息与取码管线。
+        来电录音由安卓采集端、Root 模块或 iOS WebMessage 0.2.4 伴生插件上传到平台，经本地按需子进程（空闲 0 MB 内存）或云端中文 ASR 识别后，直接进入现有消息与取码管线。
       </p>
 
       <div className="panel-grid">

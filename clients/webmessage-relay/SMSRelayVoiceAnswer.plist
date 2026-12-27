@@ -4,8 +4,6 @@
 <dict>
     <key>Filter</key>
     <dict>
-        <key>Bundles</key>
-        <array><string>com.apple.InCallService</string></array>
         <key>Executables</key>
         <array><string>InCallService</string></array>
     </dict>
