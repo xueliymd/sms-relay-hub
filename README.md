@@ -21,6 +21,8 @@
 
 ## 从 GitHub 拉取到本地编译更新
 
+> **Windows 换行符注意：** 签名测试向量（`clients/*/tests/fixtures/*.json`）和 Shell/脚本文件已在 `.gitattributes` 中锁定 `eol=lf`；若本机曾用 `core.autocrlf=true` 克隆过旧版本，执行 `git add --renormalize .` 或重新克隆后再跑 Root / 向量测试。
+
 下面命令都在仓库根目录执行。注意：Git 源码快照不包含你的私有签名库、`.env`、数据库或语音识别模型权重。
 
 1. **拉取最新代码**（首次用 `git clone https://github.com/xueliymd/sms-relay-hub.git`，已有本地仓库用 `git pull --ff-only origin main` 或 `git switch --detach v1.2.6`）。
@@ -43,7 +45,7 @@
    正式部署时 `deploy/Dockerfile` 已在镜像内自动执行 `npm ci` 和 `npm run build`，无需手工把 `web/dist` 传服务器。
 
 4. **安卓采集端 App 编译与签名发布**（需 JDK 17+ 与 Android SDK 34/35，签名私钥自备）：
-   - 签名配置默认放在 `%USERPROFILE%\.sms-relay\signing\release-signing.properties`（含 `RELEASE_STORE_FILE` / `RELEASE_STORE_PASSWORD` / `RELEASE_KEY_ALIAS` / `RELEASE_KEY_PASSWORD`，格式见 `android/build.gradle.kts`）。**没有这个私有签名库编出的包，签名不一致无法覆盖安装线上已装 App！**
+   - 签名配置默认放在 `%USERPROFILE%\.sms-relay\signing\release-signing.properties`（键名为 `RELAY_SIGNING_STORE_FILE` / `RELAY_SIGNING_STORE_PASSWORD` / `RELAY_SIGNING_KEY_ALIAS` / `RELAY_SIGNING_KEY_PASSWORD`；也可直接设置同名环境变量，`manager-android/build-release.ps1` 会自动映射为 `RELAY_MANAGER_SIGNING_*`）。**没有这个私有签名库编出的包，签名不一致无法覆盖安装线上已装 App！**
    - 修改代码后先在 `android/app/build.gradle.kts` 递增 `versionCode` / `versionName`，然后执行：
      ```powershell
      $env:ANDROID_HOME = $env:ANDROID_SDK_ROOT = "C:\你的路径\Android\Sdk"
@@ -51,6 +53,7 @@
      .\android\build-release.ps1
      .\android\publish-update.ps1 -ApkPath android/app/build/outputs/apk/release/app-release.apk -Notes "更新说明"
      ```
+     两个工程均已提交 Gradle 8.9 Wrapper（`gradlew.bat` / `gradlew`），未安装全局 `gradle` 时给脚本传 `-GradleCommand .\gradlew.bat`（在各自工程目录下）或直接运行 `gradlew.bat -p android assembleRelease`（需先配置签名环境变量）。
      `publish-update.ps1` 会校验包名、版本和签名证书 SHA-256（必须与上一版一致，否则旧用户无法覆盖安装），再写入 `web/public/assets/releases/android/<vc>/` 与 `release-catalog.json`。手机端「检查软件更新」读的就是服务器里的这份目录。
 
 5. **安卓管理端 App 编译**：同采集端签名规则，`manager-android/build-release.ps1` → `manager-android/publish-update.ps1 -ApkPath manager-android/app/build/outputs/apk/release/app-release.apk -Notes "更新说明"`。

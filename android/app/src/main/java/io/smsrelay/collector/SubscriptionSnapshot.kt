@@ -344,15 +344,24 @@ private class AndroidSubscriptionSnapshotSource(context: Context) : Subscription
         hasPermission(Manifest.permission.READ_PHONE_NUMBERS) ||
             hasPermission(Manifest.permission.READ_SMS)
 
+    @SuppressLint("MissingPermission")
     override fun slotIndexForSubscription(subscriptionId: Int): Int? {
         if (subscriptionId < 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) return null
-        return runCatching { SubscriptionManager.getSlotIndex(subscriptionId) }.getOrNull()
-            ?.takeIf { it >= 0 && it < 100 }
+        // SubscriptionManager.getSlotIndex(int) was added in Android 10 (API 29).
+        if (Build.VERSION.SDK_INT >= 29) {
+            return runCatching { SubscriptionManager.getSlotIndex(subscriptionId) }.getOrNull()
+                ?.takeIf { it >= 0 && it < 100 }
+        }
+        // API 22..28 fallback: activeSubscriptionInfoList + SubscriptionInfo.simSlotIndex (API 22).
+        return runCatching {
+            val sm = appContext.getSystemService(SubscriptionManager::class.java) ?: return null
+            sm.activeSubscriptionInfoList?.firstOrNull { it.subscriptionId == subscriptionId }?.simSlotIndex
+        }.getOrNull()?.takeIf { it >= 0 && it < 100 }
     }
 
     @SuppressLint("MissingPermission")
     override fun subscriptionIdsForSlot(slotIndex: Int): IntArray? {
-        if (slotIndex !in 0..15) return null
+        if (slotIndex !in 0..15 || Build.VERSION.SDK_INT < 29) return null
         return runCatching {
             val sm = appContext.getSystemService(SubscriptionManager::class.java) ?: return null
             sm.getSubscriptionIds(slotIndex)

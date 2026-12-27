@@ -96,9 +96,11 @@ class SmsReceivedReceiver : BroadcastReceiver() {
                 var effectiveSlotHint = subscriptionHints.slotIndex
                 var effectiveSubIdHint = subscriptionHints.subscriptionId
                 if (effectiveSlotHint == null && effectiveSubIdHint != null) {
-                    effectiveSlotHint = runCatching {
-                        android.telephony.SubscriptionManager.getSlotIndex(effectiveSubIdHint)
-                    }.getOrNull()?.takeIf { it >= 0 && it < 100 }
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        effectiveSlotHint = runCatching {
+                            android.telephony.SubscriptionManager.getSlotIndex(effectiveSubIdHint)
+                        }.getOrNull()?.takeIf { it >= 0 && it < 100 }
+                    }
                 }
                 if (effectiveSlotHint == null) {
                     try {

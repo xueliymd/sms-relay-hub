@@ -517,8 +517,10 @@ object SmsInboxObserverController {
                     isMiui = isMiui,
                 )
                 val effectiveSlot = resolved.slotIndex ?: resolved.subscriptionId?.let { sid ->
-                    runCatching { SubscriptionManager.getSlotIndex(sid) }.getOrNull()
-                        ?.takeIf { it >= 0 && it < 100 }
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        runCatching { SubscriptionManager.getSlotIndex(sid) }.getOrNull()
+                            ?.takeIf { it >= 0 && it < 100 }
+                    } else null
                 }
                 val snapshot = runCatching {
                     val primary = SmsRelayRuntime.captureSubscription(

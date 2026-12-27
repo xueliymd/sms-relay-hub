@@ -7,3 +7,9 @@ clients/webmessage-relay/** text eol=lf
 *.zip binary
 *.sha256 text eol=lf
 web/public/assets/downloads/*README.md text eol=lf
+clients/*/tests/fixtures/*.json text eol=lf
+clients/tests/signature_vectors.json text eol=lf
+clients/ve-tweak/tests/fixtures/*.json text eol=lf
+gradlew text eol=lf
+*.gradle text eol=lf
+*.gradle.kts text eol=lf

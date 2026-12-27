@@ -1,6 +1,6 @@
 param(
     [string]$SigningProperties = "$env:USERPROFILE\.sms-relay\signing\release-signing.properties",
-    [string]$GradleCommand = "gradle"
+    [string]$GradleCommand = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,6 +36,10 @@ foreach ($required in @(
     }
 }
 
+if ([string]::IsNullOrWhiteSpace($GradleCommand)) {
+    $cmd = Get-Command gradle -ErrorAction SilentlyContinue
+    $GradleCommand = if ($cmd) { $cmd.Source } else { Join-Path $PSScriptRoot 'gradlew.bat' }
+}
 & $GradleCommand -p $PSScriptRoot clean testDebugUnitTest lintDebug assembleRelease --no-daemon
 if ($LASTEXITCODE -ne 0) { throw 'Manager Android release build failed' }
 
