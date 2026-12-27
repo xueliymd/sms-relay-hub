@@ -183,6 +183,68 @@ class SubscriptionSnapshotTest {
         assertNull(snapshot.phoneNumber)
         assertEquals(mapOf("subscription_id" to "9"), snapshot.toMetadata())
     }
+
+    @Test
+    fun activeFallbackReturnsFullIdentityOnlyForSingleActiveSim() {
+        val source = FakeSubscriptionSnapshotSource(
+            canReadSubscriptionInfo = true,
+            canReadPhoneNumber = false,
+            activeRecords = listOf(
+                SubscriptionRecord(
+                    slotIndex = 1,
+                    subscriptionId = 5,
+                    carrierName = "中国电信",
+                    infoNumber = "+" + "155" + "5555" + "4321",
+                ),
+            ),
+        )
+
+        val snapshot = SubscriptionSnapshotProvider(source).captureActiveSimFallback()
+
+        assertEquals(1, snapshot?.slotIndex)
+        assertEquals(5, snapshot?.subscriptionId)
+        assertEquals("中国电信", snapshot?.carrierName)
+        assertEquals("+" + "155" + "5555" + "4321", snapshot?.phoneNumber)
+        assertFalse(source.subscriptionInfoRead) // ordinal lookup path, never touches slot/subId hint caches
+    }
+
+    @Test
+    fun activeFallbackNeverGuessesPhoneOnDualSimAndOmitsMixedCarriers() {
+        val dualDifferent = FakeSubscriptionSnapshotSource(
+            canReadSubscriptionInfo = true,
+            canReadPhoneNumber = true,
+            activeRecords = listOf(
+                SubscriptionRecord(slotIndex = 0, subscriptionId = 2, carrierName = "中国联通", infoNumber = "111"),
+                SubscriptionRecord(slotIndex = 1, subscriptionId = 3, carrierName = "中国电信", infoNumber = "222"),
+            ),
+        )
+        val snap1 = SubscriptionSnapshotProvider(dualDifferent).captureActiveSimFallback()
+        assertNull(snap1)
+
+        val dualSameCarrier = FakeSubscriptionSnapshotSource(
+            canReadSubscriptionInfo = true,
+            canReadPhoneNumber = true,
+            activeRecords = listOf(
+                SubscriptionRecord(slotIndex = 0, subscriptionId = 6, carrierName = "中国电信", infoNumber = "111"),
+                SubscriptionRecord(slotIndex = 1, subscriptionId = 5, carrierName = "中国电信", infoNumber = "222"),
+            ),
+        )
+        val snap2 = SubscriptionSnapshotProvider(dualSameCarrier).captureActiveSimFallback()
+        assertEquals("中国电信", snap2?.carrierName)
+        assertNull(snap2?.slotIndex)
+        assertNull(snap2?.subscriptionId)
+        assertNull(snap2?.phoneNumber)
+    }
+
+    @Test
+    fun activeFallbackRequiresPhoneStatePermission() {
+        val source = FakeSubscriptionSnapshotSource(
+            canReadSubscriptionInfo = false,
+            canReadPhoneNumber = false,
+            activeRecords = listOf(SubscriptionRecord(0, 1, "移动", "138")),
+        )
+        assertNull(SubscriptionSnapshotProvider(source).captureActiveSimFallback())
+    }
 }
 
 private class FakeSubscriptionSnapshotSource(
@@ -197,6 +259,7 @@ private class FakeSubscriptionSnapshotSource(
     private val slotFailure: RuntimeException? = null,
     private val singleSubscriptionFailure: RuntimeException? = null,
     private val phoneFailure: RuntimeException? = null,
+    private val activeRecords: List<SubscriptionRecord>? = null,
 ) : SubscriptionSnapshotSource {
     var subscriptionInfoRead = false
     var phoneNumberRead = false
@@ -205,6 +268,11 @@ private class FakeSubscriptionSnapshotSource(
     override fun canReadSubscriptionInfo(): Boolean = canReadSubscriptionInfo
 
     override fun canReadPhoneNumber(): Boolean = canReadPhoneNumber
+
+    override fun activeSubscriptionCount(): Int? = activeRecords?.size
+
+    override fun findSubscriptionAtActiveOrdinal(ordinal: Int): SubscriptionRecord? =
+        activeRecords?.getOrNull(ordinal)
 
     override fun findSubscriptionById(subscriptionId: Int): SubscriptionRecord? {
         subscriptionInfoRead = true

@@ -348,4 +348,3 @@ func (d *daemonRunner) uploadOne(ctx context.Context, bodyPath, idemKey string) 
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return resp.StatusCode, nil
 }
-

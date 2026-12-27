@@ -179,16 +179,29 @@ async def consume_device_enrollment(
     raw_token = payload.get("enrollment_token")
     if not isinstance(raw_device_id, str) or not isinstance(raw_token, str):
         raise RelayError(422, "invalid_enrollment_request", "device_id and enrollment_token are required")
+    expected_client_type = payload.get("expected_client_type")
+    if expected_client_type is not None:
+        if not isinstance(expected_client_type, str):
+            raise RelayError(422, "invalid_enrollment_request", "expected_client_type must be a string")
+        expected_client_type = expected_client_type.strip()
+        if expected_client_type not in {"android_app", "root_module"}:
+            raise RelayError(422, "invalid_enrollment_request", "expected_client_type is unsupported")
     try:
         device_id = UUID(raw_device_id.strip())
     except ValueError:
         raise RelayError(422, "invalid_enrollment_request", "device_id is invalid") from None
     try:
-        enrollment = store.consume_enrollment_token(device_id, raw_token)
+        enrollment = store.consume_enrollment_token(
+            device_id, raw_token, expected_client_type=expected_client_type
+        )
     except ValueError as exc:
         error_code = str(exc)
         if error_code == "enrollment_token_expired":
             raise RelayError(410, error_code, "Enrollment QR code has expired") from exc
+        if error_code == "device_client_type_mismatch":
+            raise RelayError(
+                409, error_code, "Enrollment QR belongs to a different client type"
+            ) from exc
         if error_code == "device_enrollment_unavailable":
             raise RelayError(409, error_code, "Device is not available for enrollment") from exc
         raise RelayError(400, "invalid_enrollment_token", "Enrollment QR code is invalid or already used") from exc
@@ -1359,6 +1372,7 @@ def build_shortcut_payload(
     message: Any,
     *,
     received_at: datetime | None = None,
+    phone_number: Any = None,
 ) -> dict[str, Any]:
     """Convert an iOS ExtensionInput into the existing ingest contract."""
     now = received_at or datetime.now(timezone.utc)
@@ -1450,7 +1464,9 @@ def build_shortcut_payload(
     # Newer iOS versions may include the receiving line in Shortcut Input;
     # older versions expose only sender/content/date. This is optional
     # enrichment and must never block accepting the SMS.
-    if isinstance(phone_value, str):
+    if phone_value is None and isinstance(phone_number, str):
+        phone_value = phone_number
+    if isinstance(phone_value, str) and phone_value.strip():
         try:
             metadata["phone_number"] = normalize_phone_number(phone_value)
         except ValueError:
@@ -1523,7 +1539,22 @@ def build_webmessage_payload(message: Any) -> dict[str, Any]:
     if isinstance(client_version, str) and client_version:
         metadata["client_version"] = client_version
 
-    return {
+    # Optional SIM enrichment reported by jailbroken companion (CoreTelephony + commcenter).
+    raw_meta = message.get("metadata")
+    if isinstance(raw_meta, dict):
+        raw_phone = raw_meta.get("phone_number")
+        if isinstance(raw_phone, str) and raw_phone.strip():
+            try:
+                metadata["phone_number"] = normalize_phone_number(raw_phone)
+            except ValueError:
+                pass
+        raw_carrier = raw_meta.get("carrier_name")
+        if isinstance(raw_carrier, str) and raw_carrier.strip():
+            cleaned = raw_carrier.strip()
+            if len(cleaned) <= 64:
+                metadata["carrier_name"] = cleaned
+
+    result = {
         "schema_version": 1,
         "client_message_id": (
             "ios-webmessage-v1:"
@@ -1535,6 +1566,10 @@ def build_webmessage_payload(message: Any) -> dict[str, Any]:
         "source": "ios_webmessage",
         "metadata": metadata,
     }
+    raw_slot = message.get("sim_slot")
+    if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) and 0 <= raw_slot <= 7:
+        result["sim_slot"] = raw_slot
+    return result
 
 
 async def read_ingest_body(request: Request) -> bytes:
@@ -1894,8 +1929,17 @@ async def ingest_shortcut(
             raise ValueError("message is required")
         device_received_at = _parse_shortcut_received_at(request_payload.get("received_at"))
         payload = validate_ingest_payload(
-            build_shortcut_payload(request_payload["message"], received_at=device_received_at)
+            build_shortcut_payload(
+                request_payload["message"],
+                received_at=device_received_at,
+                phone_number=request_payload.get("phone_number"),
+            )
         )
+        raw_slot = request_payload.get("sim_slot")
+        if raw_slot is not None:
+            if isinstance(raw_slot, bool) or not isinstance(raw_slot, int) or raw_slot < 0 or raw_slot > 7:
+                raise ValueError("sim_slot must be a non-negative integer between 0 and 7")
+            payload["sim_slot"] = raw_slot
         canonical_raw = json.dumps(
             {**payload, "received_at": payload["received_at"].isoformat()},
             separators=(",", ":"),

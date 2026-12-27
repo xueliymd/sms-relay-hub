@@ -1,6 +1,9 @@
 #import "SMSRelayWebMessageClient.h"
 #import "RetryPolicy.h"
 
+#import <CoreTelephony/CTCarrier.h>
+#import <CoreTelephony/CTTelephonyNetworkInfo.h>
+
 #import <arpa/inet.h>
 #import <fcntl.h>
 #import <float.h>
@@ -14,7 +17,8 @@
 static NSString *const kSMSRelayConfigurationPath = @"/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist";
 static NSString *const kSMSRelayDatabasePath = @"/var/mobile/Library/SMS/sms.db";
 static NSString *const kSMSRelayEndpointPath = @"/api/v1/ingest/webmessage";
-static NSString *const kSMSRelayClientVersion = @"webmessage-relay-0.2.2";
+static NSString *const kSMSRelayClientVersion = @"webmessage-relay-0.2.3";
+static NSString *const kSMSRelayCommCenterPath = @"/var/wireless/Library/Preferences/com.apple.commcenter.plist";
 static NSUInteger const kSMSRelayMaximumQueueDepth = 32;
 static NSUInteger const kSMSRelayMaximumConfigurationBytes = 16384;
 
@@ -79,6 +83,131 @@ static BOOL SMSRelayReadFile(NSData **output) {
     close(descriptor);
     *output = data;
     return YES;
+}
+
+
+// Reads current active SIM info (carrier via public CoreTelephony API, phone number from
+// CommCenter's own on-disk plist, with optional user-configured PhoneNumber override).
+// Safe fallbacks everywhere: never throws, never crashes on iOS 12.
+static NSString *SMSRelayNormalizeLocalPhone(NSString *raw) {
+    if (![raw isKindOfClass:[NSString class]]) return nil;
+    NSMutableString *digits = [NSMutableString string];
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        unichar ch = [raw characterAtIndex:i];
+        if (ch == '+' && digits.length == 0) {
+            [digits appendFormat:@"%C", ch];
+        } else if (ch >= '0' && ch <= '9') {
+            [digits appendFormat:@"%C", ch];
+        }
+    }
+    NSString *clean = [NSString stringWithString:digits];
+    if ([clean hasPrefix:@"+86"]) clean = [clean substringFromIndex:3];
+    else if ([clean hasPrefix:@"86"] && clean.length == 13) clean = [clean substringFromIndex:2];
+    if (clean.length < 5 || clean.length > 20) return nil;
+    return clean;
+}
+
+static NSString *SMSRelayOperatorNameForMCCMNC(NSString *mcc, NSString *mnc) {
+    NSString *m = [mcc isKindOfClass:[NSString class]] ? mcc : @"";
+    NSString *n = [mnc isKindOfClass:[NSString class]] ? mnc : @"";
+    if (n.length == 1) n = [@"0" stringByAppendingString:n];
+    if (![m isEqualToString:@"460"]) return nil;
+    if ([n isEqualToString:@"00"] || [n isEqualToString:@"02"] || [n isEqualToString:@"07"] ||
+        [n isEqualToString:@"08"] || [n isEqualToString:@"20"]) return @"中国移动";
+    if ([n isEqualToString:@"01"] || [n isEqualToString:@"06"] || [n isEqualToString:@"09"] ||
+        [n isEqualToString:@"10"] || [n isEqualToString:@"11"]) {
+        // 46011 is Telecom below; handle explicit set carefully:
+    }
+    if ([n isEqualToString:@"01"] || [n isEqualToString:@"06"] || [n isEqualToString:@"09"]) return @"中国联通";
+    if ([n isEqualToString:@"03"] || [n isEqualToString:@"05"] || [n isEqualToString:@"11"] ||
+        [n isEqualToString:@"12"]) return @"中国电信";
+    if ([n isEqualToString:@"15"]) return @"中国广电";
+    return nil;
+}
+
+static NSDictionary *SMSRelayReadSIMInfo(void) {
+    static NSDictionary *cached = nil;
+    static NSTimeInterval cachedAt = 0;
+    static NSObject *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ lock = [[NSObject alloc] init]; });
+    @synchronized (lock) {
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (cached != nil && now - cachedAt >= 0 && now - cachedAt < 60.0) {
+            return cached;
+        }
+        NSMutableDictionary *result = [NSMutableDictionary dictionary];
+
+        // 1. Carrier name & MCC/MNC via public CoreTelephony API (available iOS 4+/12).
+        @try {
+            CTTelephonyNetworkInfo *info = [[CTTelephonyNetworkInfo alloc] init];
+            CTCarrier *carrier = nil;
+            if (@available(iOS 12.0, *)) {
+                NSDictionary<NSString *, CTCarrier *> *providers = [info serviceSubscriberCellularProviders];
+                if ([providers isKindOfClass:[NSDictionary class]]) {
+                    carrier = [providers objectForKey:@"0000000100000001"] ?: providers.allValues.firstObject;
+                }
+            } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                carrier = [info subscriberCellularProvider];
+#pragma clang diagnostic pop
+            }
+            NSString *carrierName = carrier.carrierName;
+            if ([carrierName isKindOfClass:[NSString class]] && carrierName.length > 0) {
+                result[@"carrier_name"] = carrierName;
+            }
+            NSString *mcc = carrier.mobileCountryCode;
+            NSString *mnc = carrier.mobileNetworkCode;
+            if ([mcc isKindOfClass:[NSString class]] && mcc.length > 0) result[@"sim_mcc"] = mcc;
+            if ([mnc isKindOfClass:[NSString class]] && mnc.length > 0) result[@"sim_mnc"] = mnc;
+        } @catch (__unused NSException *exception) {}
+
+        // 2. Read phone number / carrier / ICCID from CommCenter plist (WebMessage runs as root).
+        @try {
+            NSData *raw = nil;
+            int fd = open(kSMSRelayCommCenterPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+            if (fd >= 0) {
+                struct stat st;
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < 1048576) {
+                    raw = [NSMutableData dataWithLength:(NSUInteger)st.st_size];
+                    ssize_t got = read(fd, ((NSMutableData *)raw).mutableBytes, (size_t)st.st_size);
+                    if (got != (ssize_t)st.st_size) raw = nil;
+                }
+                close(fd);
+            }
+            if (raw != nil) {
+                id plist = [NSPropertyListSerialization propertyListWithData:raw
+                                                                     options:NSPropertyListImmutable
+                                                                      format:NULL
+                                                                       error:nil];
+                if ([plist isKindOfClass:[NSDictionary class]]) {
+                    NSDictionary *dict = (NSDictionary *)plist;
+                    NSString *num = SMSRelayNormalizeLocalPhone(dict[@"PhoneNumber"]);
+                    if (num != nil) result[@"phone_number"] = num;
+                    if (result[@"carrier_name"] == nil) {
+                        NSString *mccVal = [NSString stringWithFormat:@"%@", dict[@"LastKnownServingMcc"] ?: @""];
+                        NSString *mncVal = [NSString stringWithFormat:@"%@", dict[@"LastKnownServingMnc"] ?: @""];
+                        NSString *byCode = SMSRelayOperatorNameForMCCMNC(mccVal, mncVal);
+                        if (byCode != nil) result[@"carrier_name"] = byCode;
+                    }
+                }
+            }
+        } @catch (__unused NSException *exception) {}
+
+        // 3. Optional manual override in preferences plist (PhoneNumber key) or read existing config.
+        @try {
+            NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:kSMSRelayConfigurationPath];
+            if ([prefs isKindOfClass:[NSDictionary class]]) {
+                NSString *overridePhone = SMSRelayNormalizeLocalPhone(prefs[@"PhoneNumber"]);
+                if (overridePhone != nil) result[@"phone_number"] = overridePhone;
+            }
+        } @catch (__unused NSException *exception) {}
+
+        cached = [result copy];
+        cachedAt = now;
+        return cached;
+    }
 }
 
 static BOOL SMSRelayHostIsPrivateIPv4(NSString *host) {
@@ -303,7 +432,7 @@ static NSString *SMSRelayISO8601String(NSDate *date) {
         } else {
             NSDate *receivedAt = SMSRelayDateFromAppleValue(sqlite3_column_int64(statement, 2));
             NSString *service = SMSRelayStringColumn(statement, 3);
-            payload = @{
+            NSMutableDictionary *mutablePayload = [@{
                 @"guid": guid,
                 @"sender": sender,
                 @"body": body,
@@ -311,7 +440,18 @@ static NSString *SMSRelayISO8601String(NSDate *date) {
                 @"service": service,
                 @"is_from_me": @NO,
                 @"client_version": kSMSRelayClientVersion,
-            };
+            } mutableCopy];
+            // iPhone 6 is single-SIM (physical slot 0). Attach active SIM phone/carrier so the
+            // platform can bind and identify receiving identity automatically.
+            NSDictionary *simInfo = SMSRelayReadSIMInfo();
+            if (simInfo.count > 0) {
+                mutablePayload[@"sim_slot"] = @0;
+                NSMutableDictionary *meta = [NSMutableDictionary dictionary];
+                if (simInfo[@"phone_number"] != nil) meta[@"phone_number"] = simInfo[@"phone_number"];
+                if (simInfo[@"carrier_name"] != nil) meta[@"carrier_name"] = simInfo[@"carrier_name"];
+                if (meta.count > 0) mutablePayload[@"metadata"] = meta;
+            }
+            payload = mutablePayload;
         }
     }
     sqlite3_finalize(statement);

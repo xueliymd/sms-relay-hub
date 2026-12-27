@@ -1,8 +1,14 @@
-# SMS Relay for WebMessage 0.2.2
+# SMS Relay for WebMessage 0.2.3
 
 面向 **iPhone 6 / iOS 12 / Chimera rootful 越狱**的独立伴生插件（含两个部分：注入官方 WebMessage 守护进程的短信上报组件，以及注入 `InCallService` 的策略自动接听/录音组件）。短信通过 HTTPS 主动提交到 SMS Relay Hub，不需要电脑常开、同一 Wi-Fi、隧道或 WebSocket 客户端。
 
 **验证边界：** 0.1.x 已在 iPhone 6 / iOS 12.5.8 / Chimera 核对安装、配置与新短信上报。0.2.0 起加入语音接听/上传；0.2.2 针对 0.2.1 在真机上暴露的“装完语音无反应 / 30 秒不挂断 / 重传产生重复记录”做了专项修复。原生编译、签名页哈希与安装脚本检查不等于所有机型通话内录效果已验收，请以本机一通真实来电验证。上游 WebMessage 注明支持 iOS 12–14，但作者说明 iOS 12 未充分测试。
+
+## 0.2.3 新增：SIM 手机号与运营商上报
+
+- **上报本机手机号与运营商：** 通过系统 CoreTelephony 读取当前 SIM 运营商（带 MCC/MNC 兜底映射），并从 `commcenter.plist` 读取本机号码，随新短信 payload 的 `metadata.phone_number`、`metadata.carrier_name` 与顶层 `sim_slot=0`（iPhone 6 单卡）上报。
+- **平台自动绑定卡槽 0：** 平台收到后会自动把该手机号与「中国移动/联通/电信」运营商写入本设备卡槽 0（管理员手动改过的号码不会被覆盖），双手机号脚本按手机号取码可直接命中，不再显示「未设置」。
+- **零额外权限与配置：** 兼容 iOS 12，无需开放更多权限；可在本插件 Preferences plist 里手动加 `PhoneNumber` 字符串键覆盖。
 
 ## 0.2.1 → 0.2.2 修复了什么
 
@@ -17,7 +23,7 @@
 
 | 文件 | 从哪里取得 | 在 Filza 中怎么做 | 是否私密 |
 | --- | --- | --- | --- |
-| `com.smsrelay.webmessage_0.2.2_iphoneos-arm.deb` | 教程的“下载 WebMessage 伴生插件 .deb”或公开下载二维码 | 打开，点击“安装”；已有旧版时直接覆盖升级 | 包内没有你的 Token |
+| `com.smsrelay.webmessage_0.2.3_iphoneos-arm.deb` | 教程的“下载 WebMessage 伴生插件 .deb”或公开下载二维码 | 打开，点击“安装”；已有旧版时直接覆盖升级 | 包内没有你的 Token |
 | `com.smsrelay.webmessage.plist` | **后台添加 iOS WebMessage 设备后，点击“下载 WebMessage 配置”** | 复制到指定 Preferences 目录，设置权限，**不是点击安装** | 含该设备 Token，不能公开分享 |
 
 **手动 Filza 导入的就是第二行的 plist。** 它不是 deb，不是 IPA，也不是 mobileconfig。首次安装 deb 不会自动知道你的平台地址和 Token；先装插件，再导入自己的配置。已连接平台的旧版手机只升级 deb，不覆盖现有配置。
@@ -56,7 +62,7 @@
 
 1. 手机保持 Chimera 越狱状态。在 Sileo 添加官方源 <https://sgtaziz.github.io/repo>，安装 **WebMessage 0.6.2**，由 Sileo 处理 libmryipc、Substrate-compatible（Substitute）、OpenSSL、PreferenceLoader 等依赖。**不要用爱思助手安装 deb**（deb 不是 ipa）。
 2. 在“设置 → WebMessage”设一个独立、非空的访问密码（不是平台 Token），不要把官方 8180 端口映射到公网。
-3. 下载 `com.smsrelay.webmessage_0.2.2_iphoneos-arm.deb`，用 Filza 打开后点“安装”；或用 root OpenSSH 上传后执行 `dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.2_iphoneos-arm.deb`。本包是 **rootful / arm64 / 最低 iOS 12.0**，不适用于 rootless / RootHide。旧版直接覆盖升级，不要先卸载。
+3. 下载 `com.smsrelay.webmessage_0.2.3_iphoneos-arm.deb`，用 Filza 打开后点“安装”；或用 root OpenSSH 上传后执行 `dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.3_iphoneos-arm.deb`。本包是 **rootful / arm64 / 最低 iOS 12.0**，不适用于 rootless / RootHide。旧版直接覆盖升级，不要先卸载。
 4. 首次安装默认 `Enabled=false`、不上传历史短信。把后台下载的 `com.smsrelay.webmessage.plist` 导入 `/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist`，属主/组 `root:wheel`、权限 `0600`（导入后配置每次新事件读取，语音同步每 15 秒读取，无需再重装 deb）。
 5. 从 Chimera 的“注销（respring）”或 Sileo 的注销做一次桌面注销（**千万不要点“重启手机 / Reboot”——Chimera 半越狱整机重启会掉越狱，需要重新打开 Chimera 激活越狱**）。`postinst` 已经自动刷新 WebMessage 守护进程并给 `InCallService` 发了重载信号；做一次注销可确保 `InCallService` 与私有框架在干净状态下加载新 Hook。
 6. 验证：发一条新短信看平台“消息”页；再在平台“语音识别”页开启接听窗口（或配置号段策略），用另一部手机拨打本机号码测试自动接听、录音、30 秒自动挂断与识别结果。
@@ -96,7 +102,7 @@
 
 在**手机的 root OpenSSH 会话**执行（假定 deb 和 plist 已上传到 `/var/mobile/Documents`）：
 
-    dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.2_iphoneos-arm.deb
+    dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.3_iphoneos-arm.deb
 
     CONFIG=/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist
     if [ -L "$CONFIG" ]; then
@@ -133,7 +139,7 @@
 
 ### 以后自己在 Filza 改时间
 
-前提：Sileo / Filza 显示 **SMS Relay for WebMessage 0.1.1 或更高版本**（当前推荐 0.2.2）。旧 0.1.0 固定 180 秒写死在程序内。
+前提：Sileo / Filza 显示 **SMS Relay for WebMessage 0.1.1 或更高版本**（当前推荐 0.2.3）。旧 0.1.0 固定 180 秒写死在程序内。
 
 1. Filza 打开 `/var/mobile/Library/Preferences/com.smsrelay.webmessage.plist`，在原 `<dict>` 内添加/修改：
    ```xml
@@ -143,7 +149,7 @@
    类型选**整数 / Integer**，允许 1–180（90 秒填 `90`，1 分钟填 `60`，3 分钟填 `180`）。缺字段或非法值回退 90 秒；要停短信转发把 `Enabled` 改为 `false`。
 2. 保持 `root:wheel`、`0600`，下条新短信起生效，不用重装、注销或重启，也不用更新服务器。已在重试中的短信不续期。
 
-安装后可看 `/var/mobile/Documents/sms-relay-webmessage-status.txt` 中的 `companion_version=0.2.2`、`daemon_reload=kickstart_ok` / `reload_ok`、`incall_service_refresh`（`term_sent` 表示已给正在运行的通话进程发重载信号，`not_running` 表示当前没有驻留、下次来电自然加载新版）。
+安装后可看 `/var/mobile/Documents/sms-relay-webmessage-status.txt` 中的 `companion_version=0.2.3`、`daemon_reload=kickstart_ok` / `reload_ok`、`incall_service_refresh`（`term_sent` 表示已给正在运行的通话进程发重载信号，`not_running` 表示当前没有驻留、下次来电自然加载新版）。
 
 ## 取码状态怎么判断
 

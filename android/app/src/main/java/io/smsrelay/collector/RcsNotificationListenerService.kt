@@ -126,14 +126,14 @@ class RcsNotificationListenerService : NotificationListenerService() {
                         val hintSlot = readSlotHint(notification, groupKey, titleHint)
                         if (delayMs <= 0L) {
                             for ((sender, body) in fresh.messages) {
-                                deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot, true)
+                                deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot, true, sbn.key)
                             }
                         } else {
                             for ((sender, body) in fresh.messages) {
                                 settleExecutor.schedule(
                                     {
                                         runCatching {
-                                            deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot, false)
+                                            deliverAfterSettle(appContext, sender, body, hintSubId, hintSlot, false, sbn.key)
                                         }
                                     },
                                     delayMs,
@@ -158,11 +158,16 @@ class RcsNotificationListenerService : NotificationListenerService() {
         subId: Int?,
         slotHint: Int?,
         notifOnlyMode: Boolean,
+        sbnKey: String?,
     ) {
         if (!notifOnlyMode && !RcsFallbackSettings.isNotifEnabled(appContext)) return
         if (!RcsEnvironmentProbe.isNotificationAccessGranted(appContext)) return
         if (RcsMessageCore.isRedactedOrMasked(body)) {
             RcsFallbackSettings.recordRedactedSkipped(appContext)
+            return
+        }
+        if (!ForwardingFilterSettings.shouldForward(appContext, body)) {
+            SmsRelayStatusStore(appContext).record("已按可选短信过滤规则跳过（模式三）")
             return
         }
         val nowMs = System.currentTimeMillis()
@@ -183,9 +188,19 @@ class RcsNotificationListenerService : NotificationListenerService() {
         }
 
         val effectiveSubId = resolveSafeSubscriptionId(appContext, subId, slotHint)
-        val snapshot = runCatching {
+        var snapshot = runCatching {
             SmsRelayRuntime.captureSubscription(appContext, slotHint, effectiveSubId)
         }.getOrNull()
+        if (snapshot?.slotIndex == null && subId == null && slotHint == null) {
+            // Mode 3 phone-permission fallback (same as SMSHelper SIM display via READ_PHONE_STATE):
+            // single active SIM -> exact slot/number; dual SIM -> never guesses, only shared carrier.
+            val phoneFallback = runCatching {
+                SubscriptionSnapshotProvider(appContext).captureActiveSimFallback(allowSingleIdentity = true)
+            }.getOrNull()
+            if (phoneFallback != null) {
+                snapshot = phoneFallback
+            }
+        }
         val payload = SmsRelayPayload.fromRcsNotification(
             sender = sender,
             body = body,
@@ -208,6 +223,9 @@ class RcsNotificationListenerService : NotificationListenerService() {
             persistFuture,
         )
         SmsRelayUploadRunner.triggerImmediate(appContext)
+        if (RcsFallbackSettings.isClearNotifAfterForward(appContext) && !sbnKey.isNullOrBlank()) {
+            runCatching { cancelNotification(sbnKey) }
+        }
     }
 
     private fun resolveSafeSubscriptionId(appContext: Context, subId: Int?, slotHint: Int?): Int? {
@@ -286,6 +304,7 @@ class RcsNotificationListenerService : NotificationListenerService() {
         val directKeys = listOf(
             "slot", "slot_index", "slot_id", "slotId", "sim_slot",
             "android.telephony.extra.SLOT_INDEX", "phone_id", "phoneId",
+            "com.android.phone.extra.slot", "simnum", "simNum", "slotIndex",
         )
         for (key in directKeys) {
             val value = NotificationSlotHintParser.parseNonNegativeInt(extras.get(key))

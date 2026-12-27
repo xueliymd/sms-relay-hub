@@ -12,46 +12,87 @@ import java.util.concurrent.TimeUnit
 
 class SmsReceivedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+        val action = intent.action ?: return
+        if (action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION &&
+            action != OPPO_SPEECH_SMS_ACTION
+        ) return
         val appContext = context.applicationContext
         val broadcastReceivedAtMillis = System.currentTimeMillis()
         val broadcastReceivedElapsedNanos = SystemClock.elapsedRealtimeNanos()
-        val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
+
+        // Pure in-memory PDU decode (< 1 ms). Never do Binder/DB/Network calls on main thread.
+        val messages = runCatching { Telephony.Sms.Intents.getMessagesFromIntent(intent) }
+            .getOrNull().orEmpty()
         if (messages.isEmpty()) return
-        val sender = messages.firstNotNullOfOrNull { it.displayOriginatingAddress ?: it.originatingAddress } ?: "Unknown sender"
+        val sender = messages.firstNotNullOfOrNull {
+            it.displayOriginatingAddress ?: it.originatingAddress
+        } ?: "未知号码"
         val body = messages.joinToString(separator = "") { it.messageBody.orEmpty() }
         if (body.isBlank()) return
         val messageDate = messages.minOf { it.timestampMillis }
-        val subscriptionHints = SmsSubscriptionHintResolver.resolve(
-            extras = readSubscriptionExtras(intent),
-            messageSubscriptionIds = messages.map(::readMessageSubscriptionId),
-        )
-        val pendingResult = goAsync()
 
-        // Pooled warm threads keep JCA Cipher/Mac thread-locals hot; no raw Thread allocation per SMS.
+        // 1) Exact dedup ONLY against duplicate delivery of the SAME broadcast (manifest + runtime
+        //    receiver both firing). Pure in-memory O(1) operation on main thread — NO SharedPreferences,
+        //    NO JSON, NO Keystore decryption, NO Binder IPC on main thread.
+        val bodyHash = SmsCrossChannelDeduplicator.sha256Hex(body)
+        // Include sender + explicit subscription hint so two different SIMs or different senders
+        // receiving identical text at the same moment are NEVER treated as the same broadcast.
+        val subHintExtra = readExplicitSubscriptionRaw(intent)
+        if (SmsCrossChannelDeduplicator.checkAndMarkBroadcastExact(
+                appContext,
+                body,
+                messageDate,
+                broadcastReceivedAtMillis,
+                bodyHash,
+                senderKey = sender,
+                simKey = subHintExtra,
+            )
+        ) {
+            return
+        }
+
+        // 2) Immediately mark handled in memory so DB fallback never races ahead (even if mode/filter check later skips).
+        //    Mode/filter skipping also releases the claim below so notification channel isn't blocked by stale mark.
+        runCatching {
+            SmsInboxObserverController.markBroadcastHandled(
+                appContext,
+                sender,
+                body,
+                messageDate,
+                broadcastReceivedAtMillis,
+                bodyHash,
+            )
+        }
+
+        // 3) Everything that touches disk/config/SharedPreferences/Keystore/Binder runs on background executor.
+        val pendingResult = goAsync()
         captureExecutor.execute {
             var handedOffToRunner = false
             try {
                 if (SmsIntakeMode.isNotificationMode(appContext)) {
-                    // Mutually exclusive Mode 3: notification listener is the sole upload path.
                     SmsRelayStatusStore(appContext).record("免短信权限模式：短信已由通知直收通道处理")
                     return@execute
                 }
+                if (!ForwardingFilterSettings.shouldForward(appContext, body)) {
+                    SmsRelayStatusStore(appContext).record("已按可选短信过滤规则跳过（非验证码/营销短信）")
+                    return@execute
+                }
                 val config = SmsRelayRuntime.config(appContext)
+                if (config != null && RelaySwitch.isEnabled(appContext)) {
+                    RelayHttp.warmUpAsync(config.baseUrl)
+                }
+                val subscriptionHints = SmsSubscriptionHintResolver.resolve(
+                    extras = readSubscriptionExtras(intent),
+                    messageSubscriptionIds = messages.map(::readMessageSubscriptionId),
+                    activeSims = SmsInboxSubscriptionLookup.activeSims(appContext),
+                )
+
                 if (config == null) {
                     SmsRelayStatusStore(appContext).record("失败：尚未配置设备")
                     return@execute
                 }
-                if (SmsCrossChannelDeduplicator.checkAndMark(appContext, sender, body, broadcastReceivedAtMillis)) {
-                    SmsRelayStatusStore(appContext).record("已由兜底通道捕获（跨通道去重跳过）")
-                    return@execute
-                }
-                // Start TCP/TLS handshake immediately, in parallel with SIM lookup and local DB encryption.
-                RelayHttp.warmUpAsync(config.baseUrl)
 
-                // If the OEM broadcast omitted slot/sub_id extras, give the system SMS provider a brief
-                // moment to finish writing the row and read only the matching row's sub_id (never read=0,
-                // never latest-1, so back-to-back SMS keep their own SIM and none is dropped).
+                // Only sleep briefly for inbox enrichment when broadcast truly lacked SIM hints.
                 var effectiveSlotHint = subscriptionHints.slotIndex
                 var effectiveSubIdHint = subscriptionHints.subscriptionId
                 if (effectiveSlotHint == null && effectiveSubIdHint == null) {
@@ -73,38 +114,48 @@ class SmsReceivedReceiver : BroadcastReceiver() {
                     }
                 }
 
-                // SIM metadata is enrichment only. A vendor/telephony provider can temporarily reject
-                // or omit SubscriptionInfo while the SMS itself is already available.
                 var subscriptionMetadataFailed = false
                 val subscriptionSnapshot = try {
-                    SmsRelayRuntime.captureSubscription(
+                    val primary = SmsRelayRuntime.captureSubscription(
                         context = appContext,
                         slotIndexHint = effectiveSlotHint,
                         subscriptionIdHint = effectiveSubIdHint,
                     )
+                    if (primary.slotIndex != null || primary.phoneNumber != null) {
+                        primary
+                    } else {
+                        val fallback = runCatching {
+                            SubscriptionSnapshotProvider(appContext).captureActiveSimFallback(allowSingleIdentity = true)
+                        }.getOrNull()
+                        if (fallback != null && fallback.slotIndex != null) {
+                            fallback
+                        } else {
+                            primary.copy(carrierName = primary.carrierName ?: fallback?.carrierName)
+                        }
+                    }
                 } catch (_: Exception) {
                     subscriptionMetadataFailed = true
                     null
                 }
+                val finalSlotHint = subscriptionSnapshot?.slotIndex ?: effectiveSlotHint
+
                 val payload = SmsRelayPayload.fromSms(
                     sender = sender,
                     body = body,
                     messageDateMillis = messageDate,
                     receivedAtMillis = broadcastReceivedAtMillis,
-                    simSlot = effectiveSlotHint,
+                    simSlot = finalSlotHint,
                     subscriptionSnapshot = subscriptionSnapshot,
                     collectorInstanceId = CollectorIdentityStore(appContext).getOrCreate(),
                     collectorVersion = BuildConfig.VERSION_NAME,
                     collectorMode = "android_app",
                 )
 
-                // Persist encrypted row asynchronously on a serial DB executor while the upload
-                // runner starts HTTP immediately using the in-memory payload. The runner awaits
-                // this Future before marking the DB row uploaded so local state cannot be lost.
                 val repository = SmsRelayRuntime.repository(appContext)
-                val persistFuture = dbExecutor.submit(Callable { repository.enqueue(payload) })
+                // Always complete Future with true on completion: insert returning false only means the row
+                // ALREADY existed in DB (dedup insert), NOT that persistence failed.
+                val persistFuture = dbExecutor.submit(Callable { repository.enqueue(payload); true })
 
-                // 用户已暂停转发：只落库不上报，恢复后由队列自动补传。
                 if (!RelaySwitch.isEnabled(appContext)) {
                     runCatching { persistFuture.get(5, TimeUnit.SECONDS) }
                     SmsRelayStatusStore(appContext).record("已加入本地队列（转发已暂停，恢复后自动补传）")
@@ -113,15 +164,9 @@ class SmsReceivedReceiver : BroadcastReceiver() {
 
                 ImmediateUploadPayloadStore.offer(payload, broadcastReceivedElapsedNanos, persistFuture)
                 SmsRelayStatusStore(appContext).record(
-                    if (subscriptionMetadataFailed) {
-                        "已加入同步队列（SIM元数据暂不可用）"
-                    } else {
-                        "已加入同步队列"
-                    },
+                    if (subscriptionMetadataFailed) "已加入同步队列（SIM元数据暂不可用）" else "已加入同步队列",
                 )
-                // Direct in-process uploader: do not start a new FGS per SMS on Android 15/OPlus.
-                // Broadcast finish is tied to pass completion (with runner-side 8s hard cap).
-                SmsRelayUploadRunner.triggerImmediate(appContext) {
+                SmsRelayUploadRunner.triggerImmediate(appContext, payload.clientMessageId) {
                     runCatching { pendingResult.finish() }
                 }
                 handedOffToRunner = true
@@ -143,16 +188,37 @@ class SmsReceivedReceiver : BroadcastReceiver() {
         }
     }
 
+    private fun readExplicitSubscriptionRaw(intent: Intent): String {
+        val extras = intent.extras ?: return ""
+        for (key in listOf(
+            "android.telephony.extra.SUBSCRIPTION_INDEX", "subscription", "sub_id", "slot",
+        )) {
+            val v = runCatching { extras.get(key) }.getOrNull()
+            if (v != null) return "${'$'}key=${'$'}v"
+        }
+        return ""
+    }
+
     private fun readSubscriptionExtras(intent: Intent): Map<String, Any?> = buildMap {
-        SmsSubscriptionHintResolver.relevantKeys().forEach { key ->
+        val extras = intent.extras ?: return@buildMap
+        val keys = LinkedHashSet<String>().apply {
+            addAll(SmsSubscriptionHintResolver.relevantKeys())
+            for (key in extras.keySet()) {
+                val lower = key.lowercase(java.util.Locale.ROOT)
+                if (lower in setOf("simid", "slotindex", "slotnumber", "subid", "phoneid")) add(key)
+            }
+        }
+        for (key in keys) {
             val value = try {
-                intent.extras?.get(key)
+                extras.get(key)
             } catch (_: SecurityException) {
                 null
             } catch (_: RuntimeException) {
                 null
             }
-            if (value != null) put(key, value)
+            if (value != null && (value is Number || value is String || value is IntArray || value is LongArray)) {
+                put(key, value)
+            }
         }
     }
 
@@ -176,7 +242,8 @@ class SmsReceivedReceiver : BroadcastReceiver() {
 
     private companion object {
         const val CAPTURE_FAILURE_STATUS = "SMS capture failed"
-        const val INBOX_ENRICH_DELAY_MS = 600L
+        const val OPPO_SPEECH_SMS_ACTION = "android.provider.OppoSpeechAssist.SMS_RECEIVED"
+        const val INBOX_ENRICH_DELAY_MS = 450L
         val captureExecutor = Executors.newFixedThreadPool(4) { task ->
             Thread(task, "sms-relay-capture").apply { isDaemon = true }
         }

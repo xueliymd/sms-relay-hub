@@ -532,7 +532,7 @@ test("shows an installable WebMessage package, safe download QR and the iOS 12 s
   fireEvent.click(screen.getByRole("tab", { name: "iOS 12 WebMessage" }));
 
   expect(screen.getByRole("link", { name: "下载 WebMessage 伴生插件 .deb" })).toHaveAttribute(
-    "href", "/assets/downloads/com.smsrelay.webmessage_0.2.2_iphoneos-arm.deb",
+    "href", "/assets/downloads/com.smsrelay.webmessage_0.2.3_iphoneos-arm.deb",
   );
   expect(await screen.findByRole("img", { name: "WebMessage deb 下载二维码" })).toHaveAttribute("src", expect.stringMatching(/^data:image/));
   expect(screen.getByRole("link", { name: "WebMessage 官方源" })).toHaveAttribute("href", "https://sgtaziz.github.io/repo");

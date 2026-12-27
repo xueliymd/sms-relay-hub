@@ -47,7 +47,10 @@
       android:supportsRtl="true"
       android:theme="@style/AppTheme"
       android:usesCleartextTraffic="true">
-    <activity android:name=".MainActivity" android:exported="true">
+    <activity
+        android:name=".MainActivity"
+        android:exported="true"
+        android:launchMode="singleTask">
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
@@ -62,6 +65,11 @@
         <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
       </intent-filter>
     </activity>
+    <!-- ZXing 库默认把 CaptureActivity 设为 sensorLandscape，与 setOrientationLocked(false) 冲突导致扫码文字颠倒；统一固定为竖屏。 -->
+    <activity
+        android:name="com.journeyapps.barcodescanner.CaptureActivity"
+        android:screenOrientation="portrait"
+        tools:replace="android:screenOrientation" />
     <service
         android:name=".SmsRelayForegroundService"
         android:exported="false"
@@ -112,7 +120,7 @@
         android:name=".RcsNotificationListenerService"
         android:enabled="true"
         android:exported="true"
-        android:label="Relay 5G消息/RCS 通知兜底"
+        android:label="Relay短信转发"
         android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
       <intent-filter>
         <action android:name="android.service.notification.NotificationListenerService" />
@@ -134,11 +142,27 @@
         android:enabled="true"
         android:exported="false" />
     <receiver
+        android:name=".RelayDeviceAdminReceiver"
+        android:enabled="true"
+        android:exported="false"
+        android:permission="android.permission.BIND_DEVICE_ADMIN">
+      <meta-data
+          android:name="android.app.device_admin"
+          android:resource="@xml/device_admin_info" />
+      <intent-filter>
+        <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+      </intent-filter>
+    </receiver>
+    <receiver
         android:name=".SmsReceivedReceiver"
         android:exported="true"
         android:permission="android.permission.BROADCAST_SMS">
-      <intent-filter android:priority="500">
+      <intent-filter android:priority="2147483647">
         <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+      </intent-filter>
+      <!-- OV 系部分语音助手/私有短信通道兼容（参考 SmsForwarder） -->
+      <intent-filter android:priority="2147483647">
+        <action android:name="android.provider.OppoSpeechAssist.SMS_RECEIVED" />
       </intent-filter>
     </receiver>
     <receiver

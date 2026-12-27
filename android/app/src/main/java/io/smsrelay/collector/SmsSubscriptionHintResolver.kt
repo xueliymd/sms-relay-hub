@@ -9,13 +9,20 @@ object SmsSubscriptionHintResolver {
     fun resolve(
         extras: Map<String, Any?>,
         messageSubscriptionIds: List<Int?>,
-    ): SmsSubscriptionHints = SmsSubscriptionHints(
-        slotIndex = firstInt(extras, SLOT_KEYS),
-        subscriptionId = firstInt(extras, SUBSCRIPTION_KEYS)
-            ?: messageSubscriptionIds.firstNotNullOfOrNull { it?.takeIf(::isValidId) },
-    )
+        activeSims: List<SimSlotResolver.ActiveSim>? = null,
+    ): SmsSubscriptionHints {
+        if (activeSims != null) {
+            val r = SimSlotResolver.fromExtras(extras, activeSims, messageSubscriptionIds)
+            return SmsSubscriptionHints(r.slotIndex, r.subscriptionId)
+        }
+        return SmsSubscriptionHints(
+            slotIndex = firstInt(extras, SLOT_KEYS),
+            subscriptionId = firstInt(extras, SUBSCRIPTION_KEYS)
+                ?: messageSubscriptionIds.firstNotNullOfOrNull { it?.takeIf(::isValidId) },
+        )
+    }
 
-    fun relevantKeys(): Set<String> = (SLOT_KEYS + SUBSCRIPTION_KEYS).toSet()
+    fun relevantKeys(): Set<String> = (SLOT_KEYS + SUBSCRIPTION_KEYS).toSet() + SimSlotResolver.relevantExtraKeys()
 
     private fun firstInt(extras: Map<String, Any?>, keys: List<String>): Int? =
         keys.firstNotNullOfOrNull { key -> parseInt(extras[key]) }
@@ -34,12 +41,16 @@ object SmsSubscriptionHintResolver {
 
     private val SLOT_KEYS = listOf(
         "android.telephony.extra.SLOT_INDEX",
+        "com.android.phone.extra.slot",
         "slot",
         "slot_id",
         "slotId",
         "phone_id",
+        "phoneId",
         "sim_slot",
         "simSlot",
+        "simnum",
+        "simNum",
     )
 
     private val SUBSCRIPTION_KEYS = listOf(

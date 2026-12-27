@@ -26,12 +26,17 @@ internal data class SubscriptionRecord(
     val slotIndex: Int?,
     val subscriptionId: Int?,
     val carrierName: String?,
+    val infoNumber: String? = null,
 )
 
 internal interface SubscriptionSnapshotSource {
     fun canReadSubscriptionInfo(): Boolean
 
     fun canReadPhoneNumber(): Boolean
+
+    fun activeSubscriptionCount(): Int? = null
+
+    fun findSubscriptionAtActiveOrdinal(ordinal: Int): SubscriptionRecord? = null
 
     fun findSubscriptionById(subscriptionId: Int): SubscriptionRecord?
 
@@ -62,6 +67,7 @@ class SubscriptionSnapshotProvider internal constructor(
         var slotIndex = slotIndexHint?.takeIf { it >= 0 }
         var subscriptionId = subscriptionIdHint?.takeIf { it >= 0 }
         var carrierName: String? = null
+        var infoNumber: String? = null
         val subscriptionInfoAccess = safeCall { source.canReadSubscriptionInfo() }
         var phoneLookupAllowed = subscriptionInfoAccess == false
 
@@ -71,6 +77,7 @@ class SubscriptionSnapshotProvider internal constructor(
                     slotIndex = result.record.slotIndex?.takeIf { it >= 0 } ?: slotIndex
                     subscriptionId = result.record.subscriptionId?.takeIf { it >= 0 }
                     carrierName = result.record.carrierName.cleanValue()
+                    infoNumber = result.record.infoNumber.cleanValue()
                     phoneLookupAllowed = true
                 }
                 SubscriptionLookupResult.Missing -> {
@@ -83,7 +90,10 @@ class SubscriptionSnapshotProvider internal constructor(
         }
 
         val phoneSubscriptionId = subscriptionId
-        val phoneNumber = if (
+        // Prefer TelephonyManager.line1Number when READ_PHONE_NUMBERS is granted; otherwise
+        // fall back to SubscriptionInfo.number which only needs READ_PHONE_STATE (same source
+        // used by SMSHelper to display SIM1/SIM2 phone numbers).
+        val line1Number = if (
             phoneLookupAllowed &&
             phoneSubscriptionId != null &&
             safeCall { source.canReadPhoneNumber() } == true
@@ -92,6 +102,7 @@ class SubscriptionSnapshotProvider internal constructor(
         } else {
             null
         }
+        val phoneNumber = line1Number ?: infoNumber
 
         return SubscriptionSnapshot(
             slotIndex = slotIndex,
@@ -99,6 +110,51 @@ class SubscriptionSnapshotProvider internal constructor(
             carrierName = carrierName,
             phoneNumber = phoneNumber,
         )
+    }
+
+    /**
+     * Phone-permission (READ_PHONE_STATE) fallback used when notification/broadcast hints carry
+     * no SIM slot (e.g. Mode 3 notification intake, or OEM broadcasts without slot extras).
+     * Reads ONLY currently active subscriptions from SubscriptionManager — never historical SIMs.
+     *
+     * - Exactly 1 active SIM (and [allowSingleIdentity]): returns its full slot / subscriptionId /
+     *   carrier / phone number so the platform can resolve receiving_phone precisely.
+     * - 2+ active SIMs: NEVER guesses which SIM received the message. Only attaches carrier_name
+     *   when every active SIM shares the SAME carrier name; leaves slotIndex/subscriptionId/phoneNumber
+     *   empty so the platform falls back to its device-bound phone matching.
+     */
+    fun captureActiveSimFallback(allowSingleIdentity: Boolean = true): SubscriptionSnapshot? {
+        if (safeCall { source.canReadSubscriptionInfo() } != true) return null
+        val activeRecords = runCatching {
+            val count = source.activeSubscriptionCount() ?: return null
+            if (count <= 0) return null
+            (0 until count).mapNotNull { source.findSubscriptionAtActiveOrdinal(it) }
+        }.getOrNull().orEmpty()
+        if (activeRecords.isEmpty()) return null
+
+        if (activeRecords.size == 1 && allowSingleIdentity) {
+            val record = activeRecords[0]
+            val subId = record.subscriptionId?.takeIf { it >= 0 }
+            val line1 = if (subId != null && safeCall { source.canReadPhoneNumber() } == true) {
+                safeCall { source.line1Number(subId) }.cleanValue()
+            } else {
+                null
+            }
+            return SubscriptionSnapshot(
+                slotIndex = record.slotIndex?.takeIf { it >= 0 },
+                subscriptionId = subId,
+                carrierName = record.carrierName.cleanValue(),
+                phoneNumber = line1 ?: record.infoNumber.cleanValue(),
+            )
+        }
+
+        val carriers = activeRecords.mapNotNull { it.carrierName.cleanValue() }.distinct()
+        val sharedCarrier = if (carriers.size == 1) carriers[0] else null
+        return if (sharedCarrier != null) {
+            SubscriptionSnapshot(carrierName = sharedCarrier)
+        } else {
+            null
+        }
     }
 
     private fun resolveSubscription(
@@ -167,6 +223,21 @@ private class AndroidSubscriptionSnapshotSource(context: Context) : Subscription
             hasPermission(Manifest.permission.READ_PHONE_NUMBERS)
 
     @SuppressLint("MissingPermission")
+    override fun activeSubscriptionCount(): Int? {
+        if (!hasPermission(Manifest.permission.READ_PHONE_STATE)) return null
+        val manager = appContext.getSystemService(SubscriptionManager::class.java) ?: return null
+        return manager.activeSubscriptionInfoList?.size ?: 0
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun findSubscriptionAtActiveOrdinal(ordinal: Int): SubscriptionRecord? {
+        if (!hasPermission(Manifest.permission.READ_PHONE_STATE)) return null
+        val manager = appContext.getSystemService(SubscriptionManager::class.java) ?: return null
+        val list = manager.activeSubscriptionInfoList ?: return null
+        return list.getOrNull(ordinal)?.toRecord()
+    }
+
+    @SuppressLint("MissingPermission")
     override fun findSubscriptionById(subscriptionId: Int): SubscriptionRecord? {
         if (!hasPermission(Manifest.permission.READ_PHONE_STATE)) return null
         val manager = appContext.getSystemService(SubscriptionManager::class.java) ?: return null
@@ -204,10 +275,12 @@ private class AndroidSubscriptionSnapshotSource(context: Context) : Subscription
         ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
 }
 
+@SuppressLint("MissingPermission")
 private fun android.telephony.SubscriptionInfo.toRecord(): SubscriptionRecord = SubscriptionRecord(
     slotIndex = simSlotIndex,
     subscriptionId = subscriptionId,
     carrierName = carrierName?.toString(),
+    infoNumber = runCatching { number?.toString() }.getOrNull(),
 )
 
 private fun String?.cleanValue(): String? = this?.trim()?.takeIf { it.isNotEmpty() }

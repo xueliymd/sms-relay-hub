@@ -59,6 +59,7 @@ class SmsRelayForegroundService : Service() {
         SmsRelayRuntime.serviceActive = true
         RelayTileService.requestSync(this)
         attachAppOverlayIfPossible()
+        runCatching { SmsBroadcastRegistrar.start(this) }
         runCatching { SmsInboxObserverController.ensureStarted(this) }
         // 指令下行复用既有 DeviceCommandPoller。前台服务存活时按 20 秒心跳领取，
         // 避免设备长时间没有新短信时只能等 WorkManager 的 15 分钟兜底；

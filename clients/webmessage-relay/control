@@ -1,6 +1,6 @@
 Package: com.smsrelay.webmessage
 Name: SMS Relay for WebMessage
-Version: 0.2.2
+Version: 0.2.3
 Architecture: iphoneos-arm
 Description: Sends newly received iOS messages and voice-OTP recordings to SMS Relay Hub over HTTP or HTTPS, with policy-gated InCallService auto-answer.
 Maintainer: SMS Relay Hub

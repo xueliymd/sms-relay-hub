@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,15 @@ import (
 
 	"github.com/google/uuid"
 )
+
+//go:embed static/jsqr.js
+var jsQRScript string
+
+const webConsoleCSP = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+func renderWebConsoleHTML() string {
+	return strings.Replace(webConsoleHTML, "</body>", "<script>\n"+jsQRScript+"\n</script>\n<script>\n"+webConsoleQRPatchScript+"\n</script>\n</body>", 1)
+}
 
 const (
 	webConsoleAddress     = "127.0.0.1:35000"
@@ -178,7 +188,7 @@ func (handler *webConsoleHandler) lastActivity() time.Time {
 func (handler *webConsoleHandler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
 	response.Header().Set("Cache-Control", "no-store")
 	response.Header().Set("X-Content-Type-Options", "nosniff")
-	response.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+	response.Header().Set("Content-Security-Policy", webConsoleCSP)
 
 	if request.URL.Path == "/" {
 		if request.Host != handler.expectedHost || request.Method != http.MethodGet {
@@ -187,7 +197,7 @@ func (handler *webConsoleHandler) ServeHTTP(response http.ResponseWriter, reques
 		}
 		handler.touch()
 		response.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(response, webConsoleHTML)
+		_, _ = io.WriteString(response, renderWebConsoleHTML())
 		return
 	}
 
@@ -367,8 +377,9 @@ func parseEnrollmentQR(raw string, now time.Time) (enrollmentQRPayload, error) {
 
 func exchangeEnrollment(ctx context.Context, payload enrollmentQRPayload) (enrollmentCredential, error) {
 	body, err := json.Marshal(map[string]string{
-		"device_id":        payload.DeviceID,
-		"enrollment_token": payload.Token,
+		"device_id":            payload.DeviceID,
+		"enrollment_token":     payload.Token,
+		"expected_client_type": "root_module",
 	})
 	if err != nil {
 		return enrollmentCredential{}, err
@@ -398,6 +409,15 @@ func exchangeEnrollment(ctx context.Context, payload enrollmentQRPayload) (enrol
 		return enrollmentCredential{}, fmt.Errorf("enrollment response unavailable")
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		if response.StatusCode == http.StatusConflict && strings.Contains(string(rawResponse), "device_client_type_mismatch") {
+			return enrollmentCredential{}, fmt.Errorf("status_409_mismatch: enrollment exchange returned %d", response.StatusCode)
+		}
+		if response.StatusCode == http.StatusBadRequest {
+			return enrollmentCredential{}, fmt.Errorf("status_400_rejected: enrollment exchange returned %d", response.StatusCode)
+		}
+		if response.StatusCode == http.StatusGone {
+			return enrollmentCredential{}, fmt.Errorf("status_410_expired: enrollment exchange returned %d", response.StatusCode)
+		}
 		return enrollmentCredential{}, fmt.Errorf("enrollment exchange returned %d", response.StatusCode)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(rawResponse))
@@ -442,7 +462,7 @@ func (handler *webConsoleHandler) handleEnrollment(response http.ResponseWriter,
 	}
 	payload, err := parseEnrollmentQR(enrollment.QRText, time.Now().UTC())
 	if err != nil {
-		writeWebJSON(response, http.StatusUnprocessableEntity, map[string]string{"error": "enrollment_invalid"})
+		writeWebJSON(response, http.StatusUnprocessableEntity, map[string]string{"error": classifyEnrollmentParseError(enrollment.QRText, err)})
 		return
 	}
 	if handler.enrollmentClient == nil {
@@ -451,7 +471,13 @@ func (handler *webConsoleHandler) handleEnrollment(response http.ResponseWriter,
 	}
 	credential, err := handler.enrollmentClient(request.Context(), payload)
 	if err != nil {
-		writeWebJSON(response, http.StatusBadGateway, map[string]string{"error": "enrollment_exchange_failed"})
+		code := "enrollment_exchange_failed"
+		if strings.Contains(err.Error(), "status_409_mismatch") {
+			code = "enrollment_client_type_mismatch"
+		} else if strings.Contains(err.Error(), "status_400_rejected") || strings.Contains(err.Error(), "status_410_expired") {
+			code = "enrollment_rejected_or_expired"
+		}
+		writeWebJSON(response, http.StatusBadGateway, map[string]string{"error": code})
 		return
 	}
 	current, err := loadWebConsoleConfig(handler.configPath)

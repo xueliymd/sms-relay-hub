@@ -117,6 +117,9 @@ func TestExchangeEnrollmentAcceptsMatchingRootCredential(t *testing.T) {
 		if body["device_id"] == "" || body["enrollment_token"] == "" {
 			t.Fatalf("body=%v", body)
 		}
+		if body["expected_client_type"] != "root_module" {
+			t.Fatalf("expected_client_type=%q in body=%v", body["expected_client_type"], body)
+		}
 		response.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(response).Encode(enrollmentCredential{
 			DeviceID: "00000000-0000-4000-8000-000000000001", ClientType: "root_module", AuthKind: "hmac",

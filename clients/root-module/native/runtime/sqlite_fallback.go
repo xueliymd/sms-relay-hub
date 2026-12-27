@@ -47,8 +47,8 @@ func runSQLiteFallback(ctx context.Context, options readOptions, baseline provid
 	if len(paths) == 0 {
 		return fmt.Errorf("database_fallback_unavailable")
 	}
-	profilesLoaded := false
-	profiles := []simProfile(nil)
+	profilesLoadedAt := time.Time{}
+	var profiles []simProfile
 	simRunner := contentProviderRunner{
 		executor:      execCommandExecutor{},
 		binary:        "/system/bin/content",
@@ -56,31 +56,29 @@ func runSQLiteFallback(ctx context.Context, options readOptions, baseline provid
 		userID:        options.userID,
 	}
 	loadProfiles := func(loadCtx context.Context) []simProfile {
-		if profilesLoaded {
+		// Refresh active SIM profiles at most once per 60s so SIM swaps/reboots never stick
+		// to stale cards. Prefer only fresh disk cache (60s TTL), never 7-day inactive cards.
+		if !profilesLoadedAt.IsZero() && time.Since(profilesLoadedAt) < simProfilesCacheTTL {
 			return profiles
 		}
-		// SIM profile lookup is best-effort and must NEVER block SMS delivery:
-		// write spool rows first using disk cache (even stale cache is fine for
-		// stable SIM numbers), then refresh asynchronously within 4s budget.
-		profilesLoaded = true
-		if cached, ok := readSIMProfilesDiskCache(options.stateDir, time.Now()); ok {
+		if cached, ok := readSIMProfilesDiskCache(options.stateDir, time.Now()); ok && len(cached.Profiles) > 0 {
 			profiles = cached.Profiles
-		} else if stale, ok := readSIMProfilesDiskCacheAllowStale(options.stateDir, time.Now(), 7*24*time.Hour); ok {
-			profiles = stale.Profiles
+			profilesLoadedAt = time.Now()
+			return profiles
 		}
-		if len(profiles) == 0 {
-			// Cold cache: give a single batched SIM read a tight 4s budget only
-			// on the very first cold start; subsequent rows always hit cache.
-			simCtx, cancel := context.WithTimeout(loadCtx, 4*time.Second)
-			defer cancel()
-			loaded, err := simRunner.ListSIMProfiles(simCtx)
-			if err == nil && len(loaded) > 0 {
-				profiles = loaded
-				_ = writeSIMProfilesDiskCache(options.stateDir, simProfilesDiskCache{
-					CachedAtMillis: time.Now().UnixMilli(), Profiles: loaded,
-				})
-			}
+		simCtx, cancel := context.WithTimeout(loadCtx, 4*time.Second)
+		defer cancel()
+		loaded, err := simRunner.ListSIMProfiles(simCtx)
+		profilesLoadedAt = time.Now()
+		if err == nil && len(loaded) > 0 {
+			profiles = loaded
+			_ = writeSIMProfilesDiskCache(options.stateDir, simProfilesDiskCache{
+				CachedAtMillis: time.Now().UnixMilli(), Profiles: loaded,
+			})
+			return profiles
 		}
+		// If active SIM lookup failed (e.g. transient telephony service hiccup), keep previously
+		// resolved active profiles in memory rather than returning historical cards.
 		return profiles
 	}
 	completed := false
@@ -621,7 +619,7 @@ func sqliteRowEvent(row sqliteSMSRow, profileSets ...[]simProfile) smsEvent {
 		},
 	}
 	if len(profileSets) > 0 {
-		if snapshot, ok := chooseSIMSnapshot(profileSets[0], row.subscriptionID, row.simID, nil); ok {
+		if snapshot, ok := resolveSIMWithSingleActiveFallback(profileSets[0], row.subscriptionID, row.simID, nil); ok {
 			event.SIMSlot = snapshot.SlotIndex
 			event.Metadata.SubscriptionID = snapshot.SubscriptionID
 			event.Metadata.SIMID = snapshot.SIMID

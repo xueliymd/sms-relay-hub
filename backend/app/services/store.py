@@ -623,6 +623,17 @@ class RelayStore:
             f"message:{message_id}:body:v1",
         )
 
+    @staticmethod
+    def _coerce_subscription_id(value: object) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value if 0 <= value <= 2147483647 else None
+        if isinstance(value, str) and value.strip().isdigit():
+            parsed = int(value.strip())
+            return parsed if 0 <= parsed <= 2147483647 else None
+        return None
+
     def _upsert_observed_sim_profile(
         self,
         session: Session,
@@ -633,14 +644,7 @@ class RelayStore:
     ) -> DeviceSimProfileModel | None:
         if not isinstance(metadata, dict):
             metadata = {}
-        subscription_value = metadata.get("subscription_id")
-        subscription_id = (
-            subscription_value
-            if isinstance(subscription_value, int)
-            and not isinstance(subscription_value, bool)
-            and subscription_value >= 0
-            else None
-        )
+        subscription_id = self._coerce_subscription_id(metadata.get("subscription_id"))
         slot_index = (
             sim_slot
             if isinstance(sim_slot, int) and not isinstance(sim_slot, bool) and sim_slot >= 0
@@ -713,12 +717,7 @@ class RelayStore:
         metadata = payload.get("metadata")
         if not isinstance(metadata, dict):
             metadata = {}
-        raw_subscription_id = metadata.get("subscription_id")
-        subscription_id = (
-            raw_subscription_id
-            if isinstance(raw_subscription_id, int) and not isinstance(raw_subscription_id, bool)
-            else None
-        )
+        subscription_id = self._coerce_subscription_id(metadata.get("subscription_id"))
         raw_slot = payload.get("sim_slot")
         sim_slot = raw_slot if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) else None
         profiles = session.scalars(
@@ -965,6 +964,8 @@ class RelayStore:
         self,
         device_id: UUID,
         raw_token: str,
+        *,
+        expected_client_type: str | None = None,
     ) -> DeviceEnrollmentCredential:
         normalized_token = raw_token.strip()
         if len(normalized_token) < 32 or len(normalized_token) > 256:
@@ -985,6 +986,29 @@ class RelayStore:
                     raise ValueError("invalid_enrollment_token")
                 if as_utc(token_model.expires_at) <= now:
                     raise ValueError("enrollment_token_expired")
+                # Validate device eligibility and client type BEFORE burning the one-time token.
+                # A mismatched scanner (e.g. Android app scanning a root_module QR) must not
+                # consume the ticket, so the rightful client can still redeem it.
+                model = session.scalar(
+                    select(DeviceModel)
+                    .where(DeviceModel.id == str(device_id))
+                    .with_for_update()
+                )
+                if (
+                    expected_client_type is not None
+                    and model is not None
+                    and model.client_type != expected_client_type
+                ):
+                    raise ValueError("device_client_type_mismatch")
+                if (
+                    model is None
+                    or not model.active
+                    or model.client_type not in {"android_app", "root_module"}
+                    or model.auth_kind != "hmac"
+                    or not model.hmac_secret_nonce
+                    or not model.hmac_secret_ciphertext
+                ):
+                    raise ValueError("device_enrollment_unavailable")
                 claimed = cast(
                     CursorResult[Any],
                     session.execute(
@@ -1001,20 +1025,6 @@ class RelayStore:
                 )
                 if claimed.rowcount != 1:
                     raise ValueError("invalid_enrollment_token")
-                model = session.scalar(
-                    select(DeviceModel)
-                    .where(DeviceModel.id == str(device_id))
-                    .with_for_update()
-                )
-                if (
-                    model is None
-                    or not model.active
-                    or model.client_type not in {"android_app", "root_module"}
-                    or model.auth_kind != "hmac"
-                    or not model.hmac_secret_nonce
-                    or not model.hmac_secret_ciphertext
-                ):
-                    raise ValueError("device_enrollment_unavailable")
                 secret = self.crypto.decrypt_text(
                     EncryptedValue(
                         model.hmac_secret_nonce,

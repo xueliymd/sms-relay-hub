@@ -17,9 +17,9 @@ type simSnapshot struct {
 }
 
 func chooseSIMSnapshot(profiles []simProfile, subscriptionID *int, simID *int, slotIndex *int) (simSnapshot, bool) {
-	match := func(profile simProfile) bool { return false }
+	// 1. Explicit subscription id (sub_id column >= 0) is authoritative.
 	if subscriptionID != nil {
-		match = func(profile simProfile) bool {
+		match := func(profile simProfile) bool {
 			return profile.SubscriptionID != nil && *profile.SubscriptionID == *subscriptionID
 		}
 		if snapshot, ok := selectSIMMatches(profiles, match); ok {
@@ -27,31 +27,30 @@ func chooseSIMSnapshot(profiles []simProfile, subscriptionID *int, simID *int, s
 		}
 	}
 	if simID != nil {
-		match = func(profile simProfile) bool {
-			return profile.SIMID != nil && *profile.SIMID == *simID
-		}
-		if snapshot, ok := selectSIMMatches(profiles, match); ok {
-			return snapshot, true
-		}
-		// Several vendor SMS providers store the Android subscription ID in a
-		// column named sim_id. Accept it only when it uniquely matches an active
-		// subscription profile.
-		match = func(profile simProfile) bool {
+		// MIUI stores subscription_id in sms.sim_id (e.g. 5/6) while siminfo.sim_id is 0/1.
+		// Therefore match ACTIVE subscription IDs before physical slot indices, and only
+		// consider active SIMs (profiles passed here contain ONLY current active SIMs).
+		matchSub := func(profile simProfile) bool {
 			return profile.SubscriptionID != nil && *profile.SubscriptionID == *simID
 		}
-		if snapshot, ok := selectSIMMatches(profiles, match); ok {
+		if snapshot, ok := selectSIMMatches(profiles, matchSub); ok {
 			return snapshot, true
 		}
-		// Older ROMs use sim_id as a zero-based physical slot.
-		match = func(profile simProfile) bool {
+		matchSimID := func(profile simProfile) bool {
+			return profile.SIMID != nil && *profile.SIMID == *simID
+		}
+		if snapshot, ok := selectSIMMatches(profiles, matchSimID); ok {
+			return snapshot, true
+		}
+		matchSlot := func(profile simProfile) bool {
 			return profile.SlotIndex != nil && *profile.SlotIndex == *simID
 		}
-		if snapshot, ok := selectSIMMatches(profiles, match); ok {
+		if snapshot, ok := selectSIMMatches(profiles, matchSlot); ok {
 			return snapshot, true
 		}
 	}
 	if slotIndex != nil {
-		match = func(profile simProfile) bool {
+		match := func(profile simProfile) bool {
 			return profile.SlotIndex != nil && *profile.SlotIndex == *slotIndex
 		}
 		if snapshot, ok := selectSIMMatches(profiles, match); ok {
@@ -90,4 +89,23 @@ func selectSIMMatches(profiles []simProfile, match func(simProfile) bool) (simSn
 		PhoneNumber:    phone,
 		CarrierName:    selected.CarrierName,
 	}, true
+}
+
+// resolveSIMWithSingleActiveFallback resolves from hints first, and only when the device
+// currently has EXACTLY ONE active SIM fills identity from that single active SIM. It never
+// guesses across 2+ active SIMs.
+func resolveSIMWithSingleActiveFallback(profiles []simProfile, subscriptionID *int, simID *int, slotIndex *int) (simSnapshot, bool) {
+	if snapshot, ok := chooseSIMSnapshot(profiles, subscriptionID, simID, slotIndex); ok {
+		return snapshot, true
+	}
+	var valid []simProfile
+	for _, p := range profiles {
+		if p.SlotIndex != nil && *p.SlotIndex >= 0 {
+			valid = append(valid, p)
+		}
+	}
+	if len(valid) == 1 {
+		return selectSIMMatches(valid, func(simProfile) bool { return true })
+	}
+	return simSnapshot{}, false
 }

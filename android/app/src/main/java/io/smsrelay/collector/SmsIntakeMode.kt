@@ -48,6 +48,14 @@ object SmsIntakeMode {
             .apply()
         RcsFallbackSettings.setNotifEnabled(appContext, normalized == MODE_NOTIFICATION)
         runCatching { SmsInboxObserverController.refresh(appContext) }
+        runCatching { SmsInboxObserverController.resetCursorToNow(appContext) }
+        runCatching {
+            if (normalized == MODE_NOTIFICATION) {
+                SmsBroadcastRegistrar.stop(appContext)
+            } else {
+                SmsBroadcastRegistrar.start(appContext)
+            }
+        }
     }
 
     fun titleOf(mode: Int): String = when (mode) {

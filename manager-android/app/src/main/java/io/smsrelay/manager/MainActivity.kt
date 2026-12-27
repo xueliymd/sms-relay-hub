@@ -1539,9 +1539,16 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_HORIZONTAL
                 topMargin = dp(8)
             })
+            val targetHint = when (device.clientType) {
+                "android_app" -> "适用端：安卓采集端 App（请用采集端「扫码自动配置」扫；Root 模块请勿扫此码）"
+                "root_module" -> "适用端：Root 模块控制台（请粘贴到 Root 模块导入；安卓采集端 App 请勿扫此码）"
+                else -> "适用端类型：${device.clientType}"
+            }
             val expiry = bodyText(
                 this,
                 "设备：${qr.deviceName} · 5 分钟内有效且只能成功使用一次。\n" +
+                    "$targetHint\n" +
+                    "注意：对同一设备重新生成二维码，会使上一张未使用的旧二维码立即失效；请直接扫最新这一张。\n" +
                     "Android 采集端：点“扫描后台二维码自动配置”（另一台手机直接扫屏幕，或截屏后从相册识别）。\n" +
                     "Root 模块：在模块控制台扫码或粘贴扫码内容导入。\n\n${qr.qrText}",
             ).apply { setTextIsSelectable(true) }

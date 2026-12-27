@@ -94,8 +94,10 @@ func TestContentProviderReadRowsFallsBackProjectionAndExpandsWhere(t *testing.T)
 		if len(rows) != 1 || rows[0]["body"] != "hi=1, x" || rows[0]["date"] != "1786863717139" {
 			t.Fatalf("rows=%v", rows)
 		}
-		if len(executor.calls) != 2 {
-			t.Fatalf("calls=%d want=2", len(executor.calls))
+		// First call tries full projection, second fetches base rows; remaining calls try
+		// individual optional columns (sub_id, sim_id) independently without dropping base data.
+		if len(executor.calls) < 2 || len(executor.calls) > 4 {
+			t.Fatalf("calls=%d want 2..4", len(executor.calls))
 		}
 		fullCall := executor.calls[0]
 		baseCall := executor.calls[1]

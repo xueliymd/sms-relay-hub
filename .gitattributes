@@ -6,3 +6,4 @@ clients/webmessage-relay/** text eol=lf
 *.apk binary
 *.zip binary
 *.sha256 text eol=lf
+web/public/assets/downloads/*README.md text eol=lf

@@ -22,8 +22,14 @@ class RelayTileService : TileService() {
 
     override fun onTileAdded() {
         super.onTileAdded()
+        ControlCenterTile.recordPlacement(this, true)
         ensureServiceHealthy()
         syncTile()
+    }
+
+    override fun onTileRemoved() {
+        ControlCenterTile.recordPlacement(this, false)
+        super.onTileRemoved()
     }
 
     override fun onStartListening() {
@@ -70,6 +76,7 @@ class RelayTileService : TileService() {
     override fun onClick() {
         super.onClick()
         runCatching {
+            ControlCenterTile.recordPlacement(this, true)
             if (SmsRelayRuntime.config(this) == null) {
                 openMainActivityFromTile()
                 return@runCatching
@@ -93,7 +100,7 @@ class RelayTileService : TileService() {
     @SuppressLint("StartActivityAndCollapseDeprecated")
     private fun openMainActivityFromTile(autoResumeAndFinish: Boolean = false) {
         val intent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             if (autoResumeAndFinish) {
                 putExtra(EXTRA_TILE_AUTO_RESUME, true)
             }

@@ -4,7 +4,9 @@ import android.content.Context
 import android.os.PowerManager
 import android.os.SystemClock
 import java.util.concurrent.Callable
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CompletionService
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -38,7 +40,6 @@ internal object UploadBatchPlanner {
             if (existing == null) {
                 memoryById[id] = item
             } else {
-                // Keep earliest broadcast timestamp for accurate broadcast-to-response timing.
                 if (item.broadcastReceivedElapsedNanos < existing.broadcastReceivedElapsedNanos) {
                     memoryById[id] = item
                 }
@@ -48,7 +49,6 @@ internal object UploadBatchPlanner {
         val planned = ArrayList<PlannedUploadItem>(minOf(limit, memoryById.size + pendingEntities.size))
         val seen = HashSet<String>(planned.size)
 
-        // Memory items first: they already carry plaintext in memory and exact broadcast timestamps.
         for ((id, item) in memoryById) {
             if (planned.size >= limit) return planned
             seen.add(id)
@@ -84,18 +84,25 @@ internal object UploadBatchPlanner {
 }
 
 /**
- * Unified upload runner:
- * - Serializes passes with [passLock] so memory fast-path and WorkManager never double-upload concurrently.
- * - Uploads up to 4 payloads concurrently over the shared OkHttp connection pool.
- * - Lets DB encryption/insert run in parallel with HTTP; only waits for DB persistence before marking state.
- * - Keeps durable DB rows PENDING on retryable failures and uses WorkManager + bounded fast retries.
+ * Dual-lane upload engine:
+ * - FAST LANE (broadcast / fresh in-memory SMS): never waits behind DB backlog decryption or slow
+ *   retry passes. Dispatches straight to HTTP with a shared OkHttp connection pool. Each broadcast's
+ *   goAsync() completion is finished as soon as THAT message finishes HTTP (not when the whole batch
+ *   finishes), so one slow SMS never delays another SMS's response.
+ * - BACKLOG LANE (durable DB pending rows / retries): serialized on its own lock, drains historical
+ *   backlog with parallel HTTP without blocking the fast lane.
+ * - Cross-lane duplicate guard: `inFlightIds` ensures the same clientMessageId is never POSTed twice
+ *   concurrently, while distinct SMS always upload concurrently.
  */
 object SmsRelayUploadRunner {
-    private val passLock = ReentrantLock()
-    private val triggerExecutor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "sms-relay-upload-runner").apply { isDaemon = true }
+    private val backlogLock = ReentrantLock()
+    private val fastTriggerExecutor = Executors.newCachedThreadPool { task ->
+        Thread(task, "sms-relay-fast-dispatch").apply { isDaemon = true }
     }
-    private val uploadExecutor = Executors.newFixedThreadPool(PARALLEL_UPLOADS) { task ->
+    private val backlogTriggerExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "sms-relay-backlog-runner").apply { isDaemon = true }
+    }
+    private val backlogUploadExecutor = Executors.newFixedThreadPool(BACKLOG_UPLOAD_THREADS) { task ->
         Thread(task, "sms-relay-http-upload").apply { isDaemon = true }
     }
     private val retryScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
@@ -105,10 +112,14 @@ object SmsRelayUploadRunner {
         Thread(task, "sms-relay-broadcast-finish").apply { isDaemon = true }
     }
 
-    private val passQueued = AtomicBoolean(false)
-    private val rerunRequested = AtomicBoolean(false)
+    /** clientMessageId -> callbacks waiting for that specific broadcast to finish HTTP. */
+    private val completionsById = ConcurrentHashMap<String, CopyOnWriteArrayList<BroadcastCompletion>>()
+    private val fastItemsById = ConcurrentHashMap<String, ImmediateUploadItem>()
+    private val inFlightIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private val backlogQueued = AtomicBoolean(false)
+    private val rerunBacklogRequested = AtomicBoolean(false)
     private val consecutiveFastRetries = AtomicInteger(0)
-    private val pendingCompletions = ConcurrentLinkedQueue<BroadcastCompletion>()
 
     private class BroadcastCompletion(val action: () -> Unit) {
         private val finished = AtomicBoolean(false)
@@ -121,38 +132,190 @@ object SmsRelayUploadRunner {
     }
 
     fun trigger(context: Context) {
-        triggerInternal(context.applicationContext)
+        triggerBacklog(context.applicationContext)
     }
 
-    fun triggerImmediate(context: Context, onComplete: (() -> Unit)? = null) {
+    fun triggerImmediate(context: Context, clientMessageId: String? = null, onComplete: (() -> Unit)? = null) {
         val appContext = context.applicationContext
-        if (onComplete != null) {
-            val handle = BroadcastCompletion(onComplete)
-            pendingCompletions.offer(handle)
-            // Android goAsync() requires finish within the broadcast window; never hold it past 8s.
-            completionTimeoutScheduler.schedule(
-                { handle.finish() },
-                BROADCAST_FINISH_TIMEOUT_MS,
-                TimeUnit.MILLISECONDS,
-            )
-        }
-        triggerInternal(appContext)
+        triggerFast(appContext, clientMessageId, onComplete)
     }
 
-    private fun triggerInternal(appContext: Context) {
-        rerunRequested.set(true)
-        if (!passQueued.compareAndSet(false, true)) return
-        triggerExecutor.execute {
+    private fun triggerFast(appContext: Context, clientMessageId: String?, onComplete: (() -> Unit)?) {
+        // Always attach completion callback first (handles piggyback on already in-flight sends).
+        if (onComplete != null && clientMessageId != null) {
+            val handle = BroadcastCompletion(onComplete)
+            completionsById.computeIfAbsent(clientMessageId) { CopyOnWriteArrayList() }.add(handle)
+            completionTimeoutScheduler.schedule({ runCatching { handle.finish() } }, BROADCAST_FINISH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        }
+
+        // Atomically claim this exact message id BEFORE removing it from any queue/map.
+        val claimKey = clientMessageId ?: "__poll_${'$'}{System.nanoTime()}"
+        if (!inFlightIds.add(claimKey)) {
+            // Already in flight: completion callback is attached and will fire when that send finishes.
+            if (clientMessageId == null) {
+                // Unspecified drain trigger (e.g. retry): run backlog to cover both DB and stray memory.
+                triggerBacklog(appContext)
+            }
+            return
+        }
+
+        val item: ImmediateUploadItem? = if (clientMessageId != null) {
+            val found = ImmediateUploadPayloadStore.take(clientMessageId) ?: fastItemsById.remove(clientMessageId)
+            found
+        } else {
+            ImmediateUploadPayloadStore.poll()
+        }
+
+        if (item == null) {
+            inFlightIds.remove(claimKey)
+            if (clientMessageId != null && onComplete != null) {
+                // Item was already drained by an earlier non-broadcast trigger (e.g. service restart).
+                // Delegate to backlog drain so the persisted row gets uploaded; callback will finish via fallback timer.
+                triggerBacklog(appContext)
+            } else {
+                triggerBacklog(appContext)
+            }
+            return
+        }
+
+        val targetId = item.payload.clientMessageId
+        // If claimKey differs from targetId (unspecified poll), ensure targetId is also claimed.
+        if (targetId != claimKey) {
+            if (!inFlightIds.add(targetId)) {
+                inFlightIds.remove(claimKey)
+                ImmediateUploadPayloadStore.requeue(item)
+                if (clientMessageId != null) finishCompletionsFor(clientMessageId)
+                return
+            }
+        }
+
+        fastItemsById[targetId] = item
+        fastTriggerExecutor.execute {
+            try {
+                runSingleFastItem(appContext, item)
+            } finally {
+                fastItemsById.remove(targetId)
+                inFlightIds.remove(targetId)
+                if (claimKey != targetId) inFlightIds.remove(claimKey)
+                // Drain any further queued memory items immediately.
+                if (!ImmediateUploadPayloadStore.isEmpty()) {
+                    runCatching { triggerFast(appContext, null, null) }
+                }
+            }
+        }
+    }
+
+    private fun runSingleFastItem(appContext: Context, item: ImmediateUploadItem) {
+        val powerManager = appContext.getSystemService(PowerManager::class.java)
+        val wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RelaySms:fastSms")
+        try {
+            wakeLock?.acquire(30_000L)
+            val repository = SmsRelayRuntime.repository(appContext)
+            val config = SmsRelayRuntime.config(appContext)
+            if (config == null || !RelaySwitch.isEnabled(appContext)) {
+                runCatching { item.persistFuture?.get(DB_PERSIST_WAIT_MS, TimeUnit.MILLISECONDS) }
+                return
+            }
+
+            // Upload over HTTP immediately — do NOT block on DB insert before starting the network request.
+            val client = SmsRelayHttpClient()
+            val response = runCatching { client.post(config, item.payload) }
+            val httpMs = response.getOrNull()?.elapsedMillis ?: 0L
+            val responseAtNanos = SystemClock.elapsedRealtimeNanos()
+            val broadcastMs = if (item.broadcastReceivedElapsedNanos > 0L) {
+                UploadTiming.elapsedMillis(item.broadcastReceivedElapsedNanos, responseAtNanos)
+            } else {
+                0L
+            }
+
+            // Only touch local DB after HTTP responded (keeps local mark consistent without delaying first byte).
+            // "Settled" means Future completed without throwing (the DB row now exists in relay_queue),
+            // NOT its Boolean return value (room INSERT IGNORE returns false when row already existed!).
+            var settled = item.persistFuture == null
+            for (attempt in 1..3) {
+                if (settled) break
+                val future = item.persistFuture
+                settled = try {
+                    future?.get(DB_PERSIST_WAIT_MS, TimeUnit.MILLISECONDS)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+                if (!settled && attempt < 3) Thread.sleep(150L)
+            }
+
+            val statusCode = response.getOrNull()?.statusCode
+            val outcome = if (statusCode != null) {
+                runCatching { UploadOutcome.fromStatus(statusCode) }.getOrDefault(UploadOutcome.Retryable)
+            } else {
+                UploadOutcome.Retryable
+            }
+
+            when (outcome) {
+                UploadOutcome.Uploaded, UploadOutcome.Conflict -> {
+                    if (settled) runCatching { repository.markUploadedByClientMessageId(item.payload.clientMessageId) }
+                    SmsRelayStatusStore(appContext).record(
+                        if (item.broadcastReceivedElapsedNanos > 0L) {
+                            "已实时上报（广播到响应 ${broadcastMs}ms，HTTP ${httpMs}ms）"
+                        } else {
+                            "补漏通道已实时上报（HTTP ${httpMs}ms）"
+                        },
+                    )
+                }
+                UploadOutcome.PermanentFailure -> {
+                    if (settled) {
+                        runCatching {
+                            repository.markPermanentFailureByClientMessageId(
+                                item.payload.clientMessageId, "request_rejected",
+                            )
+                        }
+                    }
+                    SmsRelayStatusStore(appContext).record("平台拒收（HTTP $statusCode）")
+                }
+                UploadOutcome.AuthBlocked -> {
+                    if (settled) runCatching { repository.markAuthBlockedByClientMessageId(item.payload.clientMessageId) }
+                    SmsRelayStatusStore(appContext).record("暂停：设备凭据已失效")
+                }
+                UploadOutcome.Retryable -> {
+                    // Always keep a durable retry path: if DB insert didn't land yet, insert synchronously now.
+                    if (!settled) {
+                        runCatching { repository.enqueue(item.payload) }
+                    }
+                    // Mark PENDING retry only if current state is PENDING (never resurrect AUTH_BLOCKED/PERMANENT_FAILURE rows).
+                    runCatching { repository.markRetryIfPending(item.payload.clientMessageId) }
+                    SmsRelayStatusStore(appContext).record("网络暂不可用，已入本地队列自动重试")
+                    triggerBacklog(appContext)
+                    scheduleBoundedFastRetry(appContext)
+                }
+            }
+        } catch (_: Exception) {
+            // Unexpected failure: make sure payload is persisted so it cannot vanish from memory.
+            runCatching { SmsRelayRuntime.repository(appContext).enqueue(item.payload) }
+            runCatching { triggerBacklog(appContext) }
+        } finally {
+            if (wakeLock?.isHeld == true) runCatching { wakeLock.release() }
+            finishCompletionsFor(item.payload.clientMessageId)
+        }
+    }
+
+    private fun finishCompletionsFor(clientMessageId: String) {
+        val list = completionsById.remove(clientMessageId) ?: return
+        for (handle in list) handle.finish()
+    }
+
+    private fun triggerBacklog(appContext: Context) {
+        rerunBacklogRequested.set(true)
+        if (!backlogQueued.compareAndSet(false, true)) return
+        backlogTriggerExecutor.execute {
             val powerManager = appContext.getSystemService(PowerManager::class.java)
-            val wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RelaySms:uploadPass")
+            val wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RelaySms:backlogPass")
             try {
                 wakeLock?.acquire(UPLOAD_WAKE_LOCK_TIMEOUT_MS)
                 var rounds = 0
                 while (rounds < MAX_ROUNDS_PER_TRIGGER) {
                     rounds += 1
-                    rerunRequested.set(false)
-                    val result = executePass(appContext)
-                    drainCompletions()
+                    rerunBacklogRequested.set(false)
+                    val result = executeBacklogPass(appContext)
                     when (result) {
                         RunResult.AuthBlocked -> break
                         RunResult.Retryable -> {
@@ -162,31 +325,21 @@ object SmsRelayUploadRunner {
                         }
                         RunResult.Success -> {
                             consecutiveFastRetries.set(0)
-                            val moreInMemory = !ImmediateUploadPayloadStore.isEmpty()
                             val moreInDb = runCatching {
                                 SmsRelayRuntime.repository(appContext).pendingCount() > 0
                             }.getOrDefault(false)
-                            if (!rerunRequested.get() && !moreInMemory && !moreInDb) break
+                            if (!rerunBacklogRequested.get() && !moreInDb) break
                         }
                     }
                 }
             } finally {
-                drainCompletions()
                 if (wakeLock?.isHeld == true) runCatching { wakeLock.release() }
-                passQueued.set(false)
+                backlogQueued.set(false)
                 runCatching { DeviceCommandPoller.poll(appContext) }
-                // Close the race where a new SMS arrives right before passQueued flips to false.
-                if (rerunRequested.get() || !ImmediateUploadPayloadStore.isEmpty()) {
-                    runCatching { triggerInternal(appContext) }
+                if (rerunBacklogRequested.get()) {
+                    runCatching { triggerBacklog(appContext) }
                 }
             }
-        }
-    }
-
-    private fun drainCompletions() {
-        while (true) {
-            val handle = pendingCompletions.poll() ?: break
-            handle.finish()
         }
     }
 
@@ -207,18 +360,30 @@ object SmsRelayUploadRunner {
         )
     }
 
-    /** WorkManager worker entry: also drains the memory queue first when present. */
     fun runOnce(context: Context): RunResult {
         val appContext = context.applicationContext
-        var result = RunResult.Success
+        // Drain a BOUNDED snapshot of memory items (never while(true) — avoids infinite loop on failing items).
+        val drained = ArrayList<ImmediateUploadItem>()
+        var guard = 0
+        while (guard < MAX_ITEMS_PER_PASS) {
+            val stray = ImmediateUploadPayloadStore.poll() ?: break
+            guard++
+            if (!inFlightIds.add(stray.payload.clientMessageId)) continue
+            try {
+                runSingleFastItem(appContext, stray)
+            } finally {
+                inFlightIds.remove(stray.payload.clientMessageId)
+                finishCompletionsFor(stray.payload.clientMessageId)
+            }
+        }
+        var result: RunResult = RunResult.Success
         var rounds = 0
         do {
-            result = executePass(appContext)
+            result = executeBacklogPass(appContext)
             rounds += 1
             if (result != RunResult.Success) break
             val pending = runCatching { SmsRelayRuntime.repository(appContext).pendingCount() }.getOrDefault(0)
-            val more = pending > 0 || !ImmediateUploadPayloadStore.isEmpty()
-            if (!more) break
+            if (pending <= 0) break
         } while (rounds < MAX_ROUNDS_PER_WORKER)
         if (result == RunResult.Success) {
             val pending = runCatching { SmsRelayRuntime.repository(appContext).pendingCount() }.getOrDefault(0)
@@ -227,88 +392,55 @@ object SmsRelayUploadRunner {
         return result
     }
 
-    /** SMS fast-path entry; drains both memory items and durable pending rows. */
     fun runImmediate(context: Context): RunResult = runOnce(context)
 
-    private fun executePass(context: Context): RunResult = passLock.withLock {
+    private fun executeBacklogPass(context: Context): RunResult = backlogLock.withLock {
         if (!RelaySwitch.isEnabled(context)) return@withLock RunResult.Success
         val config = SmsRelayRuntime.config(context) ?: return@withLock RunResult.AuthBlocked
         val repository = SmsRelayRuntime.repository(context)
 
-        val memoryItems = ArrayList<ImmediateUploadItem>()
-        while (true) {
-            val item = ImmediateUploadPayloadStore.poll() ?: break
-            memoryItems.add(item)
-        }
+        val candidates = runCatching {
+            repository.pending(MAX_ITEMS_PER_PASS * 2)
+        }.getOrDefault(emptyList()).filter { it.clientMessageId !in inFlightIds }
+        val toRun = candidates.take(MAX_ITEMS_PER_PASS)
+        if (toRun.isEmpty()) return@withLock RunResult.Success
 
-        // Fast lane: brand-new memory items are dispatched straight to HTTP without first
-        // querying and AES-decrypting up to 128 historical DB rows. Pending DB backlog is
-        // drained immediately in the next round of triggerInternal / runOnce.
-        val batch: List<PlannedUploadItem>
-        if (memoryItems.isNotEmpty()) {
-            batch = UploadBatchPlanner.plan(
-                memoryItems = memoryItems,
-                pendingEntities = emptyList(),
-                toPayload = { null },
-                limit = MAX_ITEMS_PER_PASS,
-            )
-            val plannedIds = batch.mapTo(HashSet()) { it.payload.clientMessageId }
-            for (item in memoryItems) {
-                if (item.payload.clientMessageId !in plannedIds) {
-                    ImmediateUploadPayloadStore.requeue(item)
-                }
-            }
-        } else {
-            val pendingEntities = runCatching {
-                repository.pending(MAX_ITEMS_PER_PASS * 2)
-            }.getOrDefault(emptyList())
-            batch = UploadBatchPlanner.plan(
-                memoryItems = emptyList(),
-                pendingEntities = pendingEntities,
-                toPayload = { entity -> repository.toPayload(entity) },
-                onInvalidEntity = { entity ->
-                    runCatching { repository.markPermanentFailure(entity, "local_decryption_failed") }
-                },
-                limit = MAX_ITEMS_PER_PASS,
-            )
-        }
-
+        val batch = UploadBatchPlanner.plan(
+            memoryItems = emptyList(),
+            pendingEntities = toRun,
+            toPayload = { entity -> repository.toPayload(entity) },
+            onInvalidEntity = { entity ->
+                runCatching { repository.markPermanentFailure(entity, "local_decryption_failed") }
+            },
+            limit = MAX_ITEMS_PER_PASS,
+        )
         if (batch.isEmpty()) return@withLock RunResult.Success
 
         val client = SmsRelayHttpClient()
-        val completionService = ExecutorCompletionService<CompletedUpload>(uploadExecutor)
-        val stopDispatch = AtomicBoolean(false)
+        val completionService: CompletionService<CompletedUpload> = ExecutorCompletionService(backlogUploadExecutor)
         val remainingTasks = LinkedHashMap<Future<CompletedUpload>, PlannedUploadItem>(batch.size)
         for (work in batch) {
+            if (!inFlightIds.add(work.payload.clientMessageId)) continue
             val future = completionService.submit(
-                    Callable {
-                        if (stopDispatch.get()) return@Callable CompletedUpload(work, null, 0L, 0L, skipped = true)
-                        val response = runCatching { client.post(config, work.payload) }
-                        val httpMs = response.getOrNull()?.elapsedMillis ?: 0L
-                        val responseAtNanos = SystemClock.elapsedRealtimeNanos()
-                        val broadcastMs = if (work.broadcastElapsedNanos != null) {
-                            UploadTiming.elapsedMillis(work.broadcastElapsedNanos, responseAtNanos)
-                        } else {
-                            0L
-                        }
-                        val outcome = runCatching { UploadOutcome.fromStatus(response.getOrThrow().statusCode) }
-                            .getOrDefault(UploadOutcome.Retryable)
-                        CompletedUpload(work, outcome, httpMs, broadcastMs, skipped = false)
-                    },
+                Callable {
+                    val response = runCatching { client.post(config, work.payload) }
+                    val httpMs = response.getOrNull()?.elapsedMillis ?: 0L
+                    val outcome = runCatching { UploadOutcome.fromStatus(response.getOrThrow().statusCode) }
+                        .getOrDefault(UploadOutcome.Retryable)
+                    CompletedUpload(work, outcome, httpMs)
+                },
             )
             remainingTasks[future] = work
         }
+        if (remainingTasks.isEmpty()) return@withLock RunResult.Success
 
         var uploadedCount = 0
-        var attemptedCount = 0
         var lastHttpMillis = 0L
-        var lastBroadcastMillis = 0L
-        var sawBroadcastItem = false
         var anyRetryable = false
         var authBlocked = false
+        val deadlineAtMs = SystemClock.elapsedRealtime() + BACKLOG_PASS_DEADLINE_MS
 
-        val deadlineAtMs = SystemClock.elapsedRealtime() + UPLOAD_PASS_DEADLINE_MS
-        while (remainingTasks.isNotEmpty()) {
+        taskLoop@ while (remainingTasks.isNotEmpty()) {
             val remainingMs = deadlineAtMs - SystemClock.elapsedRealtime()
             if (remainingMs <= 0L) break
             val doneFuture = try {
@@ -316,117 +448,54 @@ object SmsRelayUploadRunner {
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 null
-            }
-            if (doneFuture == null) break
+            } ?: break
             val work = remainingTasks.remove(doneFuture) ?: continue
+            inFlightIds.remove(work.payload.clientMessageId)
             val completed = runCatching { doneFuture.get() }.getOrNull()
-            if (completed == null) {
-                requeueMemoryCopy(work)
+            if (completed?.outcome == null) {
                 anyRetryable = true
                 continue
             }
-            if (completed.skipped || completed.outcome == null) {
-                requeueMemoryCopy(work)
-                continue
-            }
-
-            attemptedCount += 1
             if (completed.httpMillis > 0L) lastHttpMillis = completed.httpMillis
-            if (work.broadcastElapsedNanos != null) {
-                sawBroadcastItem = true
-                if (completed.broadcastMillis > 0L) lastBroadcastMillis = completed.broadcastMillis
-            }
-
             when (completed.outcome) {
-                UploadOutcome.Uploaded -> {
-                    // Server already confirmed receipt: never re-upload solely because local DB mark lagged.
-                    markPersisted(work) { repository.markUploadedByClientMessageId(work.payload.clientMessageId) }
+                UploadOutcome.Uploaded, UploadOutcome.Conflict -> {
+                    runCatching { repository.markUploadedByClientMessageId(work.payload.clientMessageId) }
                     uploadedCount += 1
-                    removeDuplicateMemoryCopies(work.payload.clientMessageId)
-                }
-                UploadOutcome.Conflict -> {
-                    markPersisted(work) { repository.markConflictByClientMessageId(work.payload.clientMessageId) }
-                    uploadedCount += 1
-                    removeDuplicateMemoryCopies(work.payload.clientMessageId)
                 }
                 UploadOutcome.PermanentFailure -> {
-                    markPersisted(work) {
+                    runCatching {
                         repository.markPermanentFailureByClientMessageId(work.payload.clientMessageId, "request_rejected")
                     }
-                    removeDuplicateMemoryCopies(work.payload.clientMessageId)
                 }
                 UploadOutcome.AuthBlocked -> {
-                    markPersisted(work) { repository.markAuthBlockedByClientMessageId(work.payload.clientMessageId) }
-                    removeDuplicateMemoryCopies(work.payload.clientMessageId)
+                    runCatching { repository.markAuthBlockedByClientMessageId(work.payload.clientMessageId) }
                     authBlocked = true
-                    stopDispatch.set(true)
+                    break@taskLoop
                 }
                 UploadOutcome.Retryable -> {
-                    // Only mark DB retry after making sure the async insert is not still mid-flight.
-                    if (work.persistFuture == null) {
-                        runCatching { repository.markRetryByClientMessageId(work.payload.clientMessageId) }
-                    } else {
-                        runCatching {
-                            work.persistFuture.get(DB_PERSIST_WAIT_MS, TimeUnit.MILLISECONDS)
-                            repository.markRetryByClientMessageId(work.payload.clientMessageId)
-                        }
-                    }
-                    requeueMemoryCopy(work)
+                    runCatching { repository.markRetryByClientMessageId(work.payload.clientMessageId) }
                     anyRetryable = true
                 }
             }
         }
 
-        // Cancel stragglers past the pass deadline; OkHttp aborts socket I/O on interruption.
         for ((future, work) in remainingTasks) {
             future.cancel(true)
-            requeueMemoryCopy(work)
+            inFlightIds.remove(work.payload.clientMessageId)
             anyRetryable = true
         }
 
         val statusStore = SmsRelayStatusStore(context)
         when {
             authBlocked -> statusStore.record("暂停：设备凭据已失效")
-            anyRetryable -> statusStore.record("等待网络重试")
-            attemptedCount > 0 -> {
-                val text = if (sawBroadcastItem) {
-                    "队列已同步（${uploadedCount} 条，广播到响应 ${lastBroadcastMillis}ms，HTTP ${lastHttpMillis}ms）"
-                } else {
-                    "队列已同步（${uploadedCount} 条，HTTP ${lastHttpMillis}ms）"
-                }
-                statusStore.record(text)
-            }
+            anyRetryable -> statusStore.record("部分历史短信等待网络重试")
+            uploadedCount > 0 -> statusStore.record("补传完成（${uploadedCount} 条，HTTP ${lastHttpMillis}ms）")
         }
 
-        return@withLock when {
+        when {
             authBlocked -> RunResult.AuthBlocked
             anyRetryable -> RunResult.Retryable
             else -> RunResult.Success
-        }
-    }
-
-    private fun markPersisted(work: PlannedUploadItem, mark: () -> Unit): Boolean {
-        val future = work.persistFuture
-        if (future != null) {
-            val persisted = runCatching { future.get(DB_PERSIST_WAIT_MS, TimeUnit.MILLISECONDS) }
-            if (persisted.isFailure) return false
-        }
-        // If a DB row exists (entity from pending list, or persistFuture succeeded/returned duplicate=false),
-        // mark by deterministic clientMessageId. If persistFuture failed (not inserted), never mark.
-        return runCatching {
-            mark()
-            true
-        }.getOrDefault(false)
-    }
-
-    private fun requeueMemoryCopy(work: PlannedUploadItem) {
-        val broadcastNanos = work.broadcastElapsedNanos ?: return
-        ImmediateUploadPayloadStore.offer(work.payload, broadcastNanos, work.persistFuture)
-    }
-
-    private fun removeDuplicateMemoryCopies(clientMessageId: String) {
-        while (ImmediateUploadPayloadStore.take(clientMessageId) != null) {
-            // Drain duplicate copies for the same deterministic message id.
         }
     }
 
@@ -434,20 +503,19 @@ object SmsRelayUploadRunner {
         val work: PlannedUploadItem,
         val outcome: UploadOutcome?,
         val httpMillis: Long,
-        val broadcastMillis: Long,
-        val skipped: Boolean,
     )
 
     enum class RunResult { Success, Retryable, AuthBlocked }
 
-    private const val PARALLEL_UPLOADS = 4
+    private const val FAST_UPLOAD_THREADS = 8
+    private const val BACKLOG_UPLOAD_THREADS = 4
     private const val MAX_ITEMS_PER_PASS = 64
     private const val MAX_ROUNDS_PER_TRIGGER = 4
     private const val MAX_ROUNDS_PER_WORKER = 8
-    private const val DB_PERSIST_WAIT_MS = 10_000L
-    private const val BROADCAST_FINISH_TIMEOUT_MS = 8_000L
-    private const val UPLOAD_PASS_DEADLINE_MS = 40_000L
+    private const val DB_PERSIST_WAIT_MS = 3_000L
+    private const val BROADCAST_FINISH_TIMEOUT_MS = 7_000L
+    private const val BACKLOG_PASS_DEADLINE_MS = 35_000L
     private const val FAST_RETRY_BASE_DELAY_MS = 2_000L
     private const val MAX_FAST_RETRIES = 3
-    private const val UPLOAD_WAKE_LOCK_TIMEOUT_MS = 60_000L
+    private const val UPLOAD_WAKE_LOCK_TIMEOUT_MS = 45_000L
 }

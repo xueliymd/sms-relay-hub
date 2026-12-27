@@ -125,50 +125,68 @@ func (runner contentProviderRunner) readContentField(ctx context.Context, uri st
 }
 
 func (runner contentProviderRunner) ListSIMProfiles(ctx context.Context) ([]simProfile, error) {
-	profiles, providerErr := runner.listSIMProfilesFast(ctx)
+	// Active SIMs come ONLY from dumpsys isub current active list (never historical SIMs in siminfo).
+	// siminfo is used ONLY to fill phone numbers for the currently active subscription IDs.
+	providerProfiles, providerErr := runner.listSIMProfilesFast(ctx)
 	if runner.dumpsysBinary == "" {
-		return profiles, providerErr
+		return providerProfiles, providerErr
 	}
 	dumpsysCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	raw, err := runner.executor.Run(dumpsysCtx, runner.dumpsysBinary, "isub")
 	if err != nil {
-		if len(profiles) > 0 {
-			return profiles, nil
-		}
-		if providerErr != nil {
-			return nil, providerErr
-		}
-		return nil, err
+		// Fallback only when dumpsys fails: keep entries with a valid physical slot index (sim_id 0..1),
+		// never mix all historical -1 entries.
+		return filterActiveFallbackProfiles(providerProfiles), providerErr
 	}
-	dumpsysProfiles := parseDumpsysSubscriptionProfiles(raw)
-	if len(profiles) > 0 {
-		return mergeSIMProfiles(profiles, dumpsysProfiles), nil
+	active := parseDumpsysSubscriptionProfiles(raw)
+	if len(active) == 0 {
+		// No active subscriptions (airplane/sim absent) -> return empty, never historical SIMs.
+		return []simProfile{}, nil
 	}
-	if len(dumpsysProfiles) > 0 {
-		return dumpsysProfiles, nil
-	}
-	return profiles, providerErr
+	merged := mergeSIMProfiles(active, providerProfiles)
+	// Supplement number from numberFromIms / numberFromCarrier / mNumber in dumpsys raw per active subId.
+	enrichActiveNumbersFromDumpsys(raw, merged)
+	return merged, nil
 }
 
-func mergeSIMProfiles(providerProfiles, dumpsysProfiles []simProfile) []simProfile {
-	merged := append([]simProfile(nil), providerProfiles...)
-	for index := range merged {
-		if merged[index].SubscriptionID == nil {
+// filterActiveFallbackProfiles keeps only rows whose sim_id is a valid physical slot (0..7),
+// falling back to empty when sim_id is absent (never returns inactive history).
+func filterActiveFallbackProfiles(providerProfiles []simProfile) []simProfile {
+	out := make([]simProfile, 0, len(providerProfiles))
+	for _, p := range providerProfiles {
+		if p.SIMID != nil && *p.SIMID >= 0 && *p.SIMID <= 7 {
+			if p.SlotIndex == nil {
+				slot := *p.SIMID
+				p.SlotIndex = &slot
+			}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// mergeSIMProfiles keeps active list as the base and enriches phone/carrier ONLY from matching active subId.
+func mergeSIMProfiles(active, providerProfiles []simProfile) []simProfile {
+	merged := make([]simProfile, len(active))
+	copy(merged, active)
+	for i := range merged {
+		if merged[i].SubscriptionID == nil {
 			continue
 		}
-		for _, supplement := range dumpsysProfiles {
-			if supplement.SubscriptionID == nil || *supplement.SubscriptionID != *merged[index].SubscriptionID {
+		subID := *merged[i].SubscriptionID
+		for _, p := range providerProfiles {
+			if p.SubscriptionID == nil || *p.SubscriptionID != subID {
 				continue
 			}
-			if supplement.SlotIndex != nil {
-				merged[index].SlotIndex = supplement.SlotIndex
+			if merged[i].PhoneNumber == "" && p.PhoneNumber != "" && !strings.EqualFold(p.PhoneNumber, "NULL") {
+				merged[i].PhoneNumber = p.PhoneNumber
 			}
-			if merged[index].PhoneNumber == "" {
-				merged[index].PhoneNumber = supplement.PhoneNumber
+			if merged[i].CarrierName == "" && p.CarrierName != "" && p.CarrierName != "null" {
+				merged[i].CarrierName = p.CarrierName
 			}
-			if merged[index].CarrierName == "" {
-				merged[index].CarrierName = supplement.CarrierName
+			if merged[i].SIMID == nil && p.SIMID != nil {
+				merged[i].SIMID = p.SIMID
 			}
 			break
 		}
@@ -235,54 +253,135 @@ func (runner contentProviderRunner) listSIMProfilesFromProvider(ctx context.Cont
 	return profiles, nil
 }
 
+// parseDumpsysSubscriptionProfiles extracts ONLY currently active SIMs (never inactive/history rows).
+// Supports MIUI ` ActiveSubInfoList:` blocks and modern Android `Active subscriptions:` / Logical SIM slot mapping.
 func parseDumpsysSubscriptionProfiles(raw []byte) []simProfile {
-	profiles := make([]simProfile, 0)
-	seen := make(map[int]bool)
-	for _, block := range strings.Split(string(raw), "\n") {
-		if !strings.Contains(block, "simSlotIndex=") {
-			continue
-		}
-		fields := make(map[string]string)
-		for _, name := range []string{"id", "simSlotIndex", "mNumber", "number", "carrierName"} {
-			if value, ok := parseDumpsysField(block, name); ok {
-				fields[name] = value
+	text := string(raw)
+	lines := strings.Split(text, "\n")
+
+	// 1. Collect authoritative physical-slot -> active subscription-id map if present.
+	slotToSub := make(map[int]int)
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		// Modern: "Logical SIM slot 0: subId=2"
+		if strings.HasPrefix(trimmed, "Logical SIM slot ") {
+			if v, ok := parseDumpsysField(trimmed, "subId"); ok {
+				if sid, err := strconv.Atoi(v); err == nil && sid >= 0 {
+					rest := strings.TrimPrefix(trimmed, "Logical SIM slot ")
+					slotStr := strings.SplitN(rest, ":", 2)[0]
+					if sl, err2 := strconv.Atoi(strings.TrimSpace(slotStr)); err2 == nil && sl >= 0 {
+						slotToSub[sl] = sid
+					}
+				}
 			}
 		}
-		subscriptionID, err := strconv.Atoi(fields["id"])
-		if err != nil || subscriptionID < 0 || seen[subscriptionID] {
+		// MIUI: "sSlotIndexToSubId[0]: subIds=0=[6]"
+		if strings.HasPrefix(trimmed, "sSlotIndexToSubId[") {
+			open := strings.Index(trimmed, "[")
+			closeIdx := strings.Index(trimmed, "]")
+			if open >= 0 && closeIdx > open {
+				if sl, err := strconv.Atoi(trimmed[open+1 : closeIdx]); err == nil && sl >= 0 {
+					if eq := strings.LastIndex(trimmed, "=["); eq >= 0 {
+						tail := trimmed[eq+2:]
+						endBracket := strings.Index(tail, "]")
+						if endBracket >= 0 {
+							if sid, err2 := strconv.Atoi(strings.TrimSpace(tail[:endBracket])); err2 == nil && sid >= 0 {
+								slotToSub[sl] = sid
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Scan ONLY active list sections (never "ActiveSubInfoList in the DB:", never logcat lines, never Available/inactive).
+	seenSub := make(map[int]bool)
+	bySlot := make(map[int]simProfile)
+	inActiveSection := false
+	for _, rawLine := range lines {
+		line := rawLine
+		trimmed := strings.TrimSpace(line)
+		lowerTrim := strings.ToLower(trimmed)
+		if lowerTrim == "activesubinfolist:" || lowerTrim == "active subscriptions:" ||
+			lowerTrim == "active subscription info list:" || lowerTrim == "mactivesubscriptioninfolist=" {
+			inActiveSection = true
 			continue
 		}
-		slotIndex, err := strconv.Atoi(fields["simSlotIndex"])
-		if err != nil || slotIndex < 0 {
+		if !inActiveSection {
 			continue
 		}
-		seen[subscriptionID] = true
-		slot := slotIndex
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "ActiveSubInfoList in the DB:") ||
+			strings.HasPrefix(lowerTrim, "activesubinfolist in the db:") ||
+			strings.HasPrefix(lowerTrim, "inactivesub") ||
+			strings.HasPrefix(lowerTrim, "available") ||
+			strings.HasPrefix(lowerTrim, "mavailable") ||
+			strings.HasPrefix(lowerTrim, "allsub") {
+			inActiveSection = false
+			continue
+		}
+		// A new top-level non-indented, non-record section header terminates the active block.
+		isRecordLine := strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[SubscriptionInfo")
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && !isRecordLine {
+			inActiveSection = false
+			continue
+		}
+		if !isRecordLine {
+			// Some ROMs put JSON-ish header text before braces on the same line; only accept lines containing id= & simSlotIndex=
+			if !strings.Contains(trimmed, "simSlotIndex=") || strings.HasPrefix(trimmed, "2026") || strings.HasPrefix(trimmed, "2025") {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "20") && strings.Contains(trimmed[:24], "-") {
+				continue
+			}
+		}
+		if !strings.Contains(line, "simSlotIndex=") {
+			continue
+		}
+
+		subStr, ok := parseDumpsysField(line, "id")
+		if !ok {
+			continue
+		}
+		subID, err := strconv.Atoi(subStr)
+		if err != nil || subID < 0 || seenSub[subID] {
+			continue
+		}
+		slotStr, ok := parseDumpsysField(line, "simSlotIndex")
+		if !ok {
+			continue
+		}
+		slot, err := strconv.Atoi(slotStr)
+		if err != nil || slot < 0 {
+			continue
+		}
+		if expectedSub, ok := slotToSub[slot]; ok && expectedSub != subID {
+			continue
+		}
+		seenSub[subID] = true
+
+		carrierName, _ := parseDumpsysField(line, "carrierName")
+		number := firstNonEmpty(dumpsysOptionalValue(parseFieldOrEmpty(line, "number")), dumpsysOptionalValue(parseFieldOrEmpty(line, "mNumber")))
 		profile := simProfile{
-			SlotIndex:      &slot,
-			SubscriptionID: &subscriptionID,
-			PhoneNumber:    dumpsysOptionalValue(firstNonEmpty(fields["mNumber"], fields["number"])),
-			CarrierName:    dumpsysOptionalValue(fields["carrierName"]),
+			SlotIndex:      intPtrValue(slot),
+			SubscriptionID: intPtrValue(subID),
+			PhoneNumber:    number,
+			CarrierName:    cleanSimString(carrierName),
 		}
-		profiles = append(profiles, profile)
+		bySlot[slot] = profile
+	}
+
+	profiles := make([]simProfile, 0, len(bySlot))
+	for _, p := range bySlot {
+		profiles = append(profiles, p)
 	}
 	sort.SliceStable(profiles, func(i, j int) bool {
 		return *profiles[i].SlotIndex < *profiles[j].SlotIndex
 	})
 	return profiles
-}
-
-func parseDumpsysField(block, name string) (string, bool) {
-	marker := name + "="
-	start := strings.Index(block, marker)
-	if start < 0 {
-		return "", false
-	}
-	value := block[start+len(marker):]
-	if end := strings.IndexAny(value, " ,}]"); end >= 0 {
-		value = value[:end]
-	}
-	return value, value != ""
 }
 
 func firstNonEmpty(values ...string) string {
@@ -295,10 +394,85 @@ func firstNonEmpty(values ...string) string {
 }
 
 func dumpsysOptionalValue(value string) string {
-	if value == "" || value == "null" || strings.Contains(value, "****") {
+	if value == "" || strings.EqualFold(value, "null") || strings.Contains(value, "****") {
 		return ""
 	}
 	return value
+}
+
+func parseFieldOrEmpty(block, name string) string {
+	v, _ := parseDumpsysField(block, name)
+	return v
+}
+
+func intPtrValue(v int) *int {
+	copy := v
+	return &copy
+}
+
+func cleanSimString(value string) string {
+	v := strings.TrimSpace(value)
+	if v == "" || strings.EqualFold(v, "null") || strings.Contains(v, "****") {
+		return ""
+	}
+	return v
+}
+
+func enrichActiveNumbersFromDumpsys(raw []byte, active []simProfile) {
+	for i := range active {
+		if active[i].PhoneNumber != "" || active[i].SubscriptionID == nil {
+			continue
+		}
+		subID := strconv.Itoa(*active[i].SubscriptionID)
+		for _, block := range strings.Split(string(raw), "\n") {
+			if !strings.Contains(block, "simSlotIndex=") {
+				continue
+			}
+			idVal, _ := parseDumpsysField(block, "id")
+			if idVal != subID {
+				continue
+			}
+			for _, key := range []string{"numberFromIms", "numberFromCarrier", "mNumber", "number"} {
+				if v, ok := parseDumpsysField(block, key); ok {
+					if cleaned := dumpsysOptionalValue(v); cleaned != "" {
+						active[i].PhoneNumber = cleaned
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+func parseDumpsysField(block, name string) (string, bool) {
+	// Match field name at token boundary ONLY (avoid matching "id" inside "subIds=" or "cardId=").
+	for pos := 0; pos < len(block); {
+		idx := strings.Index(block[pos:], name+"=")
+		if idx < 0 {
+			return "", false
+		}
+		start := pos + idx
+		if start > 0 {
+			prev := block[start-1]
+			// Valid preceding delimiters for key=value fields
+			if prev != ' ' && prev != '{' && prev != ',' && prev != '[' && prev != '\t' {
+				pos = start + len(name) + 1
+				continue
+			}
+		}
+		valueStart := start + len(name) + 1
+		rest := block[valueStart:]
+		end := strings.IndexAny(rest, " ,}]")
+		if end >= 0 {
+			rest = rest[:end]
+		}
+		rest = strings.TrimSuffix(rest, "]")
+		if rest == "" {
+			return "", false
+		}
+		return rest, true
+	}
+	return "", false
 }
 
 func (runner contentProviderRunner) readSIMField(ctx context.Context, rowID int64, field string) (string, bool) {
@@ -1194,10 +1368,9 @@ func (reader *providerReader) buildEvent(
 	if value, ok := readOptional("sim_id"); ok {
 		event.Metadata.SIMID = parseNonNegativeInt(value)
 	}
-	if reader.simProfiles != nil &&
-		(event.Metadata.SubscriptionID != nil || event.Metadata.SIMID != nil || event.SIMSlot != nil) {
+	if reader.simProfiles != nil {
 		if profiles, err := reader.loadSIMProfiles(ctx); err == nil {
-			if snapshot, ok := chooseSIMSnapshot(
+			if snapshot, ok := resolveSIMWithSingleActiveFallback(
 				profiles,
 				event.Metadata.SubscriptionID,
 				event.Metadata.SIMID,

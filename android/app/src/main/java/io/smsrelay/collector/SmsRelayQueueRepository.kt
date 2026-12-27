@@ -99,6 +99,10 @@ class SmsRelayQueueRepository(context: Context) {
         dao.markRetry(entity.rowId, "transient_failure")
     }
 
+    fun markRetryIfPending(clientMessageId: String) {
+        dao.markRetryIfPendingByClientMessageId(clientMessageId, "transient_failure")
+    }
+
     fun markRetryByClientMessageId(clientMessageId: String) {
         dao.markRetryByClientMessageId(clientMessageId, "transient_failure")
     }

@@ -92,6 +92,9 @@ interface SmsRelayQueueDao {
     @Query("UPDATE relay_queue SET attempts = attempts + 1, last_error = :reason WHERE row_id = :rowId")
     fun markRetry(rowId: Long, reason: String): Int
 
+    @Query("UPDATE relay_queue SET attempts = attempts + 1, last_error = :reason WHERE client_message_id = :clientMessageId AND state = 'PENDING'")
+    fun markRetryIfPendingByClientMessageId(clientMessageId: String, reason: String): Int
+
     @Query("UPDATE relay_queue SET attempts = attempts + 1, last_error = :reason WHERE client_message_id = :clientMessageId")
     fun markRetryByClientMessageId(clientMessageId: String, reason: String): Int
 

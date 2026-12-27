@@ -29,6 +29,7 @@ VOICE_ANSWER_INSTALL_PATH = (
 SYSTEM_LIBRARIES = {
     "/System/Library/Frameworks/Foundation.framework/Foundation",
     "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+    "/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony",
     "/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
     "/usr/lib/libobjc.A.dylib",
     "/usr/lib/libSystem.B.dylib",
@@ -346,6 +347,8 @@ def main() -> None:
                 "Foundation",
                 "-framework",
                 "CoreFoundation",
+                "-framework",
+                "CoreTelephony",
                 "-lobjc",
                 "-lSystem",
                 "-lsqlite3",

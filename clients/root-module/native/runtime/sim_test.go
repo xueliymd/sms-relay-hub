@@ -45,7 +45,7 @@ func TestChooseSIMSnapshotTreatsROMsimIDAsSubscriptionID(t *testing.T) {
 }
 
 func TestParseDumpsysSubscriptionProfilesSupportsSubscriptionInfoInternal(t *testing.T) {
-	raw := []byte(`
+	raw := []byte(`Active subscriptions:
   [SubscriptionInfoInternal: id=2 iccId=redacted simSlotIndex=1 carrierName=中国联通 number=[****]]
   [SubscriptionInfoInternal: id=3 iccId=redacted simSlotIndex=0 carrierName=中国电信 number=[****]]
 `)

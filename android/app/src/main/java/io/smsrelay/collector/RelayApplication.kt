@@ -9,6 +9,10 @@ class RelayApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         SmsRelayRuntime.initialize(this)
+        SmsCrossChannelDeduplicator.preWarm(this)
+        SmsInboxObserverController.preWarm(this)
+        runCatching { SmsBroadcastRegistrar.start(this) }
+        runCatching { SmsInboxObserverController.ensureStarted(this) }
 
         // 进程被任何入口拉起时把看门狗与初始拉起放到后台线程，避免拖慢 SMS_RECEIVED 冷启动。
         appInitExecutor.execute {

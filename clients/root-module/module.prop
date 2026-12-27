@@ -1,6 +1,6 @@
 id=sms-relay-root
 name=SMS Relay Root Adapter
-version=0.4.0
-versionCode=38
+version=0.4.2
+versionCode=40
 author=SMS Relay Hub
 description=纯 Go 常驻守护进程直连 SQLite 秒级转发短信（内核 inotify 唤醒、无 Shell 轮询循环）

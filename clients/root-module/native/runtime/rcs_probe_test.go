@@ -11,17 +11,17 @@ import (
 
 func TestRCSProbeDetectsMAAPEvenWhenMainRCSOff(t *testing.T) {
 	props := map[string]string{
-		"ro.product.brand":       "Xiaomi",
+		"ro.product.brand":        "Xiaomi",
 		"ro.product.manufacturer": "Xiaomi",
-		"ro.product.model":       "MI11",
-		"ro.build.version.sdk":   "31",
+		"ro.product.model":        "MI11",
+		"ro.build.version.sdk":    "31",
 		"ro.miui.ui.version.name": "V125",
 	}
 	settings := map[string]string{
-		"secure|sms_default_application":   "com.android.mms",
-		"system|pref_rcs_enable":           "0",
-		"system|pref_rcs_maap_enable":      "1",
-		"system|rcs_enable_cm":             "0",
+		"secure|sms_default_application":      "com.android.mms",
+		"system|pref_rcs_enable":              "0",
+		"system|pref_rcs_maap_enable":         "1",
+		"system|rcs_enable_cm":                "0",
 		"secure|pref_free_network_sms_enable": "1",
 	}
 	fake := func(ctx context.Context, name string, args ...string) (string, error) {

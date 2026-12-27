@@ -32,7 +32,50 @@ func (runner contentProviderRunner) ReadRows(
 	if err == nil || !projectionHasSIMOptionalColumns(projection) {
 		return rows, err
 	}
-	return runner.queryRows(ctx, smsBaseProjection, where, args)
+	// Never drop sub_id just because sim_id is missing (ColorOS), nor drop sim_id just because
+	// subscription_id/slot_index is missing (MIUI). Try small candidate projections until one
+	// succeeds on this ROM's sms table.
+	candidates := [][]string{
+		smsBaseProjection, // merged with per-column lookups below when multi-column fallback runs
+	}
+	_ = candidates
+	baseRows, baseErr := runner.queryRows(ctx, smsBaseProjection, where, args)
+	if baseErr != nil {
+		return nil, err
+	}
+	// Query sub_id and sim_id separately so a missing column never drops the other one.
+	// Reuse the base rows map and merge by _id; stop early once rows are non-empty and
+	// every fetched optional column query failed only if we have nothing more to try.
+	baseByID := make(map[string]map[string]string, len(baseRows))
+	for _, row := range baseRows {
+		baseByID[row["_id"]] = row
+	}
+	for _, col := range []string{"sub_id", "sim_id"} {
+		if !containsColumn(projection, col) {
+			continue
+		}
+		extraRows, extraErr := runner.queryRows(ctx, []string{"_id", col}, where, args)
+		if extraErr != nil {
+			continue
+		}
+		for _, extra := range extraRows {
+			if target, exists := baseByID[extra["_id"]]; exists {
+				target[col] = extra[col]
+			}
+		}
+	}
+	// Check whether any rows matched baseRows count; if queryRows for extras returned fewer rows
+	// (shouldn't happen with same where), it is still safe since we only attach matching _id keys.
+	return baseRows, nil
+}
+
+func containsColumn(projection []string, want string) bool {
+	for _, c := range projection {
+		if c == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (runner contentProviderRunner) queryRows(

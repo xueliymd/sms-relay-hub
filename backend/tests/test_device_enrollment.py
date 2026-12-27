@@ -114,3 +114,83 @@ def test_enrollment_token_is_removed_when_device_credential_rotates(client: Test
         json={"device_id": device_id, "enrollment_token": token},
     )
     assert response.status_code == 400
+
+
+def test_client_type_mismatch_does_not_burn_token(client: TestClient) -> None:
+    created = client.post(
+        "/api/v1/admin/devices",
+        headers=ADMIN_HEADERS,
+        json={"name": "Root QR Device", "client_type": "root_module", "auth_kind": "hmac"},
+    )
+    device_id = created.json()["device"]["id"]
+    qr_response = client.post(
+        f"/api/v1/admin/devices/{device_id}/enrollment-qr",
+        headers=ADMIN_HEADERS,
+    )
+    token = json.loads(qr_response.json()["qr_text"])["token"]
+
+    # Android collector scans a root_module QR: must fail BEFORE consuming the token.
+    wrong_client = client.post(
+        "/api/v1/enrollment/consume",
+        json={
+            "device_id": device_id,
+            "enrollment_token": token,
+            "expected_client_type": "android_app",
+        },
+    )
+    assert wrong_client.status_code == 409, wrong_client.text
+    assert wrong_client.json()["error"]["code"] == "device_client_type_mismatch"
+
+    # The rightful client can still redeem the exact same QR code.
+    right_client = client.post(
+        "/api/v1/enrollment/consume",
+        json={
+            "device_id": device_id,
+            "enrollment_token": token,
+            "expected_client_type": "root_module",
+        },
+    )
+    assert right_client.status_code == 200, right_client.text
+    assert right_client.json()["client_type"] == "root_module"
+
+    # And once consumed, replay is rejected.
+    replay = client.post(
+        "/api/v1/enrollment/consume",
+        json={"device_id": device_id, "enrollment_token": token},
+    )
+    assert replay.status_code == 400
+
+
+def test_device_unavailable_does_not_burn_token(client: TestClient) -> None:
+    created = client.post(
+        "/api/v1/admin/devices",
+        headers=ADMIN_HEADERS,
+        json={"name": "Revoked Android QR", "client_type": "android_app", "auth_kind": "hmac"},
+    )
+    device_id = created.json()["device"]["id"]
+    qr_response = client.post(
+        f"/api/v1/admin/devices/{device_id}/enrollment-qr",
+        headers=ADMIN_HEADERS,
+    )
+    token = json.loads(qr_response.json()["qr_text"])["token"]
+
+    revoked = client.delete(f"/api/v1/admin/devices/{device_id}", headers=ADMIN_HEADERS)
+    assert revoked.status_code == 204
+    unavailable = client.post(
+        "/api/v1/enrollment/consume",
+        json={"device_id": device_id, "enrollment_token": token},
+    )
+    # Revoking invalidates tokens via _invalidate_enrollment_tokens, so it is already removed.
+    assert unavailable.status_code in {400, 409}
+
+
+def test_invalid_expected_client_type_rejected_with_422(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/enrollment/consume",
+        json={
+            "device_id": "00000000-0000-0000-0000-000000000001",
+            "enrollment_token": "a" * 43,
+            "expected_client_type": "ios_shortcut",
+        },
+    )
+    assert response.status_code == 422

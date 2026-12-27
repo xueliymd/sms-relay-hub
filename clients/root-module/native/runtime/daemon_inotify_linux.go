@@ -3,10 +3,10 @@
 package main
 
 import (
-	"errors"
-	"context"
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"

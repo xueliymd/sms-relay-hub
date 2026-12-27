@@ -8,6 +8,7 @@ object RcsFallbackSettings {
     private const val KEY_NOTIF_ENABLED = "notif_enabled"
     private const val KEY_DB_ENABLED = "db_observer_enabled"
     private const val KEY_CUSTOM_PACKAGES = "custom_packages"
+    private const val KEY_CLEAR_NOTIF_AFTER_FORWARD = "clear_notif_after_forward"
     private const val KEY_NOTIF_FORWARDED = "stat_notif_forwarded"
     private const val KEY_DB_FORWARDED = "stat_db_forwarded"
     private const val KEY_DEDUP_SKIPPED = "stat_dedup_skipped"
@@ -49,6 +50,14 @@ object RcsFallbackSettings {
 
     fun setCustomPackages(context: Context, raw: String) {
         prefs(context).edit().putString(KEY_CUSTOM_PACKAGES, raw.trim().take(2000)).apply()
+    }
+
+    /** 参考双卡助手：模式三/通知直收转发成功后，自动清除通知栏里对应的那条短信原通知。 */
+    fun isClearNotifAfterForward(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_CLEAR_NOTIF_AFTER_FORWARD, false)
+
+    fun setClearNotifAfterForward(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_CLEAR_NOTIF_AFTER_FORWARD, enabled).apply()
     }
 
     fun parsedCustomPackages(context: Context): Set<String> =

@@ -80,14 +80,15 @@ object RelayHttp {
         val config = SmsRelayRuntime.config(context) ?: return
         if (!RelaySwitch.isEnabled(context)) return
         val metered = isMeteredNetwork(context)
-        if (metered && !force) return
         val intervalMs = keepWarmIntervalMillis(metered)
         val now = System.currentTimeMillis()
         if (!force && now - lastWarmFinishedAt.get() < intervalMs) return
         warmUpAsync(config.baseUrl)
     }
 
-    internal fun keepWarmIntervalMillis(metered: Boolean): Long = if (metered) 180_000L else 60_000L
+    // Keep idle TLS/HTTP2 connection warm on cellular too (~3KB per 4 min = <1MB/month traffic),
+    // otherwise the first SMS after an idle period pays 300-1500ms for DNS + TCP + TLS handshake.
+    internal fun keepWarmIntervalMillis(metered: Boolean): Long = if (metered) 240_000L else 60_000L
 
     private fun isMeteredNetwork(context: Context): Boolean = runCatching {
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return true
