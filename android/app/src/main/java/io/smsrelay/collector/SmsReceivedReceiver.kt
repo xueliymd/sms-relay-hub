@@ -95,7 +95,12 @@ class SmsReceivedReceiver : BroadcastReceiver() {
                 // Only sleep briefly for inbox enrichment when broadcast truly lacked SIM hints.
                 var effectiveSlotHint = subscriptionHints.slotIndex
                 var effectiveSubIdHint = subscriptionHints.subscriptionId
-                if (effectiveSlotHint == null && effectiveSubIdHint == null) {
+                if (effectiveSlotHint == null && effectiveSubIdHint != null) {
+                    effectiveSlotHint = runCatching {
+                        android.telephony.SubscriptionManager.getSlotIndex(effectiveSubIdHint)
+                    }.getOrNull()?.takeIf { it >= 0 && it < 100 }
+                }
+                if (effectiveSlotHint == null) {
                     try {
                         Thread.sleep(INBOX_ENRICH_DELAY_MS)
                         val enriched = SmsInboxSubscriptionLookup.enrich(
@@ -106,7 +111,7 @@ class SmsReceivedReceiver : BroadcastReceiver() {
                             effectiveSlotHint,
                         )
                         effectiveSlotHint = enriched.slotIndex
-                        effectiveSubIdHint = enriched.subscriptionId
+                        effectiveSubIdHint = enriched.subscriptionId ?: effectiveSubIdHint
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                     } catch (_: Exception) {
@@ -137,6 +142,7 @@ class SmsReceivedReceiver : BroadcastReceiver() {
                     subscriptionMetadataFailed = true
                     null
                 }
+                runCatching { SimProfileReporter.offerObserved(appContext, subscriptionSnapshot) }
                 val finalSlotHint = subscriptionSnapshot?.slotIndex ?: effectiveSlotHint
 
                 val payload = SmsRelayPayload.fromSms(

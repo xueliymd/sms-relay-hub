@@ -1208,10 +1208,76 @@ async def device_pending_commands(
         signature=x_signature,
     )
     try:
-        commands = store.take_pending_device_commands(device_id)
+        commands = store.take_pending_device_commands(device_id, touch_last_seen=True)
     except KeyError as exc:
         raise RelayError(404, "device_not_found", "Device not found") from exc
     return {"commands": commands}
+
+
+@router.post("/devices/self/sim-profiles")
+async def device_report_sim_profiles(
+    request: Request,
+    x_device_id: str | None = Header(default=None),
+    x_timestamp: str | None = Header(default=None),
+    x_nonce: str | None = Header(default=None),
+    x_signature: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """设备在首次配置/启动或检测到 SIM 卡槽、号码变化时主动上报 SIM 档案。
+
+    不做任何定时轮询；HMAC 鉴权 + nonce 防重放；手动绑定的手机号不会被覆盖。
+    """
+    raw = await read_ingest_body(request)
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise RelayError(422, "invalid_sim_profile", "Request body must be JSON") from exc
+    if not isinstance(payload, dict):
+        raise RelayError(422, "invalid_sim_profile", "Request body must be a JSON object")
+    raw_profiles = payload.get("sim_profiles", [])
+    if not isinstance(raw_profiles, list) or len(raw_profiles) > 16:
+        raise RelayError(422, "invalid_sim_profile", "sim_profiles must be an array of at most 16 items")
+    cleaned: list[dict[str, Any]] = []
+    try:
+        for item in raw_profiles:
+            if not isinstance(item, dict):
+                raise ValueError("each sim profile must be an object")
+            slot = item.get("slot_index")
+            if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0 or slot > 15:
+                raise ValueError("slot_index must be an integer between 0 and 15")
+            sub_id = item.get("subscription_id")
+            if sub_id is not None and (
+                isinstance(sub_id, bool) or not isinstance(sub_id, int) or sub_id < 0
+            ):
+                raise ValueError("subscription_id must be a non-negative integer or null")
+            validated = _validate_sim_profile_payload(
+                {k: v for k, v in item.items() if k != "slot_index"}
+            )
+            validated["slot_index"] = slot
+            cleaned.append(validated)
+    except ValueError as exc:
+        raise RelayError(422, "invalid_sim_profile", str(exc)) from exc
+
+    try:
+        profiles, changed = await asyncio.to_thread(
+            store.report_sim_profiles,
+            raw_body=raw,
+            device_id=x_device_id,
+            timestamp=x_timestamp,
+            nonce=x_nonce,
+            signature=x_signature,
+            sim_profiles=cleaned,
+        )
+    except InvalidDeviceCredential as exc:
+        raise RelayError(
+            401,
+            "invalid_device_token",
+            "Device credential is invalid, replayed, or revoked",
+        ) from exc
+    return {
+        "accepted": True,
+        "changed": changed,
+        "sim_profiles": [_serialize_sim_profile(profile) for profile in profiles],
+    }
 
 
 @router.post("/devices/{device_id}/commands/{command_id}/result")

@@ -11,6 +11,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class SmsRelayConfigStore(context: Context) {
+    private val appContext = context.applicationContext
     private val preferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
 
     fun load(): SmsRelayConfig? {
@@ -28,6 +29,9 @@ class SmsRelayConfigStore(context: Context) {
             .putString(KEY_DEVICE_ID, config.deviceId.trim())
             .putString(KEY_SECRET, encrypt(config.hmacSecret))
             .apply()
+        // 配置保存（手动保存 / 扫码导入 / 粘贴 JSON）后立即触发一次 SIM 档案检查上报；
+        // SimProfileReporter 内部有指纹比对，内容未变化时不会产生网络请求。
+        runCatching { SimProfileReporter.scheduleCheck(appContext) }
     }
 
     fun clear() {

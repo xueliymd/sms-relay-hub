@@ -245,6 +245,70 @@ class SubscriptionSnapshotTest {
         )
         assertNull(SubscriptionSnapshotProvider(source).captureActiveSimFallback())
     }
+
+    @Test
+    fun miuiPrivacyEmptyListStillResolvesLiveSlotViaSlotIndexMapping() {
+        // MIUI 10032=ignore：activeSubscriptionInfoList 与 getActiveSubscriptionInfo 全部返回 null，
+        // 但系统槽位映射里 subId=5 仍在卡槽 1（卡2）。
+        val source = FakeSubscriptionSnapshotSource(
+            canReadSubscriptionInfo = true,
+            canReadPhoneNumber = true,
+            liveSlotsBySubId = mapOf(5 to 1, 6 to 0),
+            slotSubIds = mapOf(0 to intArrayOf(6), 1 to intArrayOf(5)),
+            carrierBySubIdInt = mapOf(5 to "中国电信", 6 to "中国电信"),
+            phoneNumber = "{{PHONE_85dkc8w9}}",
+        )
+        val provider = SubscriptionSnapshotProvider(source)
+
+        val snap = provider.capture(slotIndexHint = null, subscriptionIdHint = 5)
+        assertEquals(1, snap.slotIndex)
+        assertEquals(5, snap.subscriptionId)
+        assertEquals("中国电信", snap.carrierName)
+        assertEquals("{{PHONE_85dkc8w9}}", snap.phoneNumber)
+
+        val active = provider.captureActiveSimList()
+        assertEquals(2, active.size)
+        assertEquals(0, active[0].slotIndex)
+        assertEquals(6, active[0].subscriptionId)
+        assertEquals(1, active[1].slotIndex)
+        assertEquals(5, active[1].subscriptionId)
+    }
+
+    @Test
+    fun trulyStaleSubscriptionIdIsDroppedWhenSlotMappingDoesNotContainIt() {
+        val source = FakeSubscriptionSnapshotSource(
+            canReadSubscriptionInfo = true,
+            canReadPhoneNumber = true,
+            liveSlotsBySubId = mapOf(5 to 1),
+            slotSubIds = mapOf(1 to intArrayOf(5)),
+        )
+        val snap = SubscriptionSnapshotProvider(source).capture(
+            slotIndexHint = null,
+            subscriptionIdHint = 999,
+        )
+        assertNull(snap.subscriptionId)
+        assertNull(snap.slotIndex)
+    }
+
+    @Test
+    fun activeSimListUsesStandardRecordsWhenAvailableAndDoesNotIncludeInactiveHistory() {
+        val source = FakeSubscriptionSnapshotSource(
+            canReadSubscriptionInfo = true,
+            canReadPhoneNumber = false,
+            activeRecords = listOf(
+                SubscriptionRecord(1, 22, "中国联通", infoNumber = "18600001111"),
+                SubscriptionRecord(0, 21, "中国移动", infoNumber = "13800002222"),
+            ),
+            liveSlotsBySubId = mapOf(21 to 0, 22 to 1),
+        )
+        val list = SubscriptionSnapshotProvider(source).captureActiveSimList()
+        assertEquals(2, list.size)
+        assertEquals(0, list[0].slotIndex)
+        assertEquals(21, list[0].subscriptionId)
+        assertEquals("13800002222", list[0].phoneNumber)
+        assertEquals(1, list[1].slotIndex)
+        assertEquals(22, list[1].subscriptionId)
+    }
 }
 
 private class FakeSubscriptionSnapshotSource(
@@ -260,6 +324,9 @@ private class FakeSubscriptionSnapshotSource(
     private val singleSubscriptionFailure: RuntimeException? = null,
     private val phoneFailure: RuntimeException? = null,
     private val activeRecords: List<SubscriptionRecord>? = null,
+    private val liveSlotsBySubId: Map<Int, Int> = emptyMap(),
+    private val slotSubIds: Map<Int, IntArray> = emptyMap(),
+    private val carrierBySubIdInt: Map<Int, String> = emptyMap(),
 ) : SubscriptionSnapshotSource {
     var subscriptionInfoRead = false
     var phoneNumberRead = false
@@ -268,6 +335,12 @@ private class FakeSubscriptionSnapshotSource(
     override fun canReadSubscriptionInfo(): Boolean = canReadSubscriptionInfo
 
     override fun canReadPhoneNumber(): Boolean = canReadPhoneNumber
+
+    override fun slotIndexForSubscription(subscriptionId: Int): Int? = liveSlotsBySubId[subscriptionId]
+
+    override fun subscriptionIdsForSlot(slotIndex: Int): IntArray? = slotSubIds[slotIndex]
+
+    override fun carrierNameForSubscription(subscriptionId: Int): String? = carrierBySubIdInt[subscriptionId]
 
     override fun activeSubscriptionCount(): Int? = activeRecords?.size
 

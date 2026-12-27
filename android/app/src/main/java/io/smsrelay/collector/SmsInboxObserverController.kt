@@ -10,6 +10,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Telephony
+import android.telephony.SubscriptionManager
 import androidx.core.content.ContextCompat
 import java.security.MessageDigest
 import org.json.JSONArray
@@ -515,10 +516,14 @@ object SmsInboxObserverController {
                     activeSims = sims,
                     isMiui = isMiui,
                 )
+                val effectiveSlot = resolved.slotIndex ?: resolved.subscriptionId?.let { sid ->
+                    runCatching { SubscriptionManager.getSlotIndex(sid) }.getOrNull()
+                        ?.takeIf { it >= 0 && it < 100 }
+                }
                 val snapshot = runCatching {
                     val primary = SmsRelayRuntime.captureSubscription(
                         appContext,
-                        resolved.slotIndex,
+                        effectiveSlot,
                         resolved.subscriptionId,
                     )
                     if (primary.slotIndex != null || primary.phoneNumber != null) {
@@ -535,7 +540,7 @@ object SmsInboxObserverController {
                     body = row.body,
                     messageDateMillis = row.date,
                     receivedAtMillis = nowMs,
-                    simSlot = snapshot?.slotIndex ?: resolved.slotIndex,
+                    simSlot = snapshot?.slotIndex ?: effectiveSlot,
                     subscriptionSnapshot = snapshot,
                     collectorInstanceId = CollectorIdentityStore(appContext).getOrCreate(),
                     collectorVersion = BuildConfig.VERSION_NAME,

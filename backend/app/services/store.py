@@ -1338,6 +1338,162 @@ class RelayStore:
             return self._sim_profile_from_model(model)
 
 
+    def report_sim_profiles(
+        self,
+        *,
+        raw_body: bytes,
+        device_id: str | None,
+        timestamp: str | None,
+        nonce: str | None,
+        signature: str | None,
+        sim_profiles: list[dict[str, Any]],
+    ) -> tuple[list[DeviceSimProfile], bool]:
+        """设备事件触发的 SIM 主动上报（首次/配置后/检测到卡槽或号码变化时调用）。
+
+        - HMAC 鉴权 + nonce 防重放（与短信上报同一规范）；
+        - 手动绑定的手机号（source='manual'）永远不被自动读取覆盖，被用户手动删除的映射也不会复活；
+        - sim_profiles 为空列表时只刷新设备在线时间与版本，绝不清空已有 SIM 档案；
+        - 仅当 SIM 档案确实发生新增或号码/订阅 ID 变化时，才对历史未解析消息做一次补算。
+        """
+        changed = False
+        with self.lock:
+            with self.session_factory.begin() as session:
+                self._begin_write_transaction(session)
+                device_model = self._authenticate_ingest_device(
+                    session,
+                    raw_body=raw_body,
+                    authorization=None,
+                    device_id=device_id,
+                    timestamp=timestamp,
+                    nonce=nonce,
+                    signature=signature,
+                )
+                if not nonce:
+                    raise InvalidDeviceCredential()
+                prior_nonce = session.scalar(
+                    select(DeviceNonceModel.id).where(
+                        DeviceNonceModel.device_id == device_model.id,
+                        DeviceNonceModel.nonce == nonce,
+                    )
+                )
+                if prior_nonce is not None:
+                    raise InvalidDeviceCredential()
+                session.add(DeviceNonceModel(device_id=device_model.id, nonce=nonce))
+
+                now = utc_now()
+                device_model.last_seen_at = now
+                device_model.runtime_updated_at = now
+                try:
+                    parsed_root = json.loads(raw_body)
+                except (ValueError, TypeError):
+                    parsed_root = {}
+                if isinstance(parsed_root, dict):
+                    version = parsed_root.get("client_version")
+                    if isinstance(version, str) and version.strip():
+                        device_model.client_version = version.strip()[:64]
+                    mode = parsed_root.get("client_mode")
+                    if isinstance(mode, str) and mode.strip():
+                        device_model.client_mode = mode.strip()[:32]
+                    instance_id = parsed_root.get("collector_instance_id")
+                    if isinstance(instance_id, str) and instance_id.strip():
+                        device_model.client_instance_id = instance_id.strip()[:160]
+
+                for item in sim_profiles[:16]:
+                    slot_index = item.get("slot_index")
+                    if (
+                        not isinstance(slot_index, int)
+                        or isinstance(slot_index, bool)
+                        or slot_index < 0
+                        or slot_index > 15
+                    ):
+                        continue
+                    subscription_id = self._coerce_subscription_id(item.get("subscription_id"))
+                    carrier_name = item.get("carrier_name")
+                    carrier = (
+                        carrier_name.strip()[:160]
+                        if isinstance(carrier_name, str) and carrier_name.strip()
+                        else None
+                    )
+                    raw_phone = item.get("phone_number")
+                    phone: str | None = None
+                    if isinstance(raw_phone, str) and raw_phone.strip():
+                        try:
+                            phone = normalize_phone_number(raw_phone)
+                        except ValueError:
+                            phone = None
+
+                    model = session.get(
+                        DeviceSimProfileModel, (device_model.id, slot_index)
+                    )
+                    if model is None:
+                        model = DeviceSimProfileModel(
+                            device_id=device_model.id,
+                            slot_index=slot_index,
+                            subscription_id=subscription_id,
+                            carrier_name=carrier,
+                            source="auto",
+                        )
+                        session.add(model)
+                        changed = True
+                        if phone is not None:
+                            encrypted = self.crypto.encrypt_text(
+                                phone,
+                                f"device-sim-profile:{device_model.id}:{slot_index}:phone:v1",
+                            )
+                            model.phone_number_nonce = encrypted.nonce
+                            model.phone_number_ciphertext = encrypted.ciphertext
+                            model.phone_number_key_version = encrypted.key_version
+                            model.phone_lookup_hash = self._phone_lookup_digest(phone)
+                    else:
+                        if subscription_id is not None and (
+                            model.source != "manual" or model.subscription_id is None
+                        ):
+                            if model.subscription_id != subscription_id:
+                                model.subscription_id = subscription_id
+                                changed = True
+                        if carrier is not None and (
+                            not model.carrier_name or model.source != "manual"
+                        ):
+                            if model.carrier_name != carrier:
+                                model.carrier_name = carrier
+
+                        if phone is not None and model.source != "manual":
+                            new_hash = self._phone_lookup_digest(phone)
+                            if model.phone_lookup_hash != new_hash:
+                                encrypted = self.crypto.encrypt_text(
+                                    phone,
+                                    f"device-sim-profile:{device_model.id}:{slot_index}:phone:v1",
+                                )
+                                model.phone_number_nonce = encrypted.nonce
+                                model.phone_number_ciphertext = encrypted.ciphertext
+                                model.phone_number_key_version = encrypted.key_version
+                                model.phone_lookup_hash = new_hash
+                                changed = True
+                        elif model.phone_lookup_hash is None and model.phone_number_ciphertext is not None:
+                            existing_phone = self._profile_phone(model)
+                            if existing_phone is not None:
+                                model.phone_lookup_hash = self._phone_lookup_digest(existing_phone)
+                    model.updated_at = now
+
+                if changed:
+                    session.flush()
+                    self._reconcile_device_receiving_identities(
+                        session, device_id=UUID(device_model.id)
+                    )
+                models = session.scalars(
+                    select(DeviceSimProfileModel)
+                    .where(DeviceSimProfileModel.device_id == device_model.id)
+                    .order_by(DeviceSimProfileModel.slot_index)
+                ).all()
+                result = [
+                    self._sim_profile_from_model(model)
+                    for model in models
+                    if not self._is_cleared_manual_sim_profile(model)
+                ]
+        if changed:
+            self._invalidate_sim_phone_cache()
+        return result, changed
+
     def delete_sim_profile(self, device_id: UUID, slot_index: int) -> None:
         with self.lock:
             with self.session_factory.begin() as session:
@@ -3204,7 +3360,13 @@ class RelayStore:
             )
         )
 
-    def take_pending_device_commands(self, device_id: UUID | str, limit: int = 10) -> list[dict[str, Any]]:
+    def take_pending_device_commands(
+        self,
+        device_id: UUID | str,
+        limit: int = 10,
+        *,
+        touch_last_seen: bool = False,
+    ) -> list[dict[str, Any]]:
         """设备轮询取指令：返回可执行指令并置为 sent。
 
         除 pending 外，也会重新投递"陈旧 sent"（超过 DEVICE_COMMAND_REDELIVER_AFTER
@@ -3213,9 +3375,22 @@ class RelayStore:
         """
         with self.lock:
             with self.session_factory.begin() as session:
-                if session.get(DeviceModel, str(device_id)) is None:
+                device_model = session.get(DeviceModel, str(device_id))
+                if device_model is None:
                     raise KeyError("device_not_found")
                 now = utc_now()
+                # 复用设备已有的指令轮询顺带刷新 last_seen_at：不增加任何额外网络请求，
+                # 只在距离上次活跃超过 30 秒时更新一次（同一事务内仅改一个字段）。
+                if (
+                    touch_last_seen
+                    and device_model.active
+                    and (
+                        device_model.last_seen_at is None
+                        or now - as_utc(device_model.last_seen_at) >= timedelta(seconds=30)
+                    )
+                ):
+                    device_model.last_seen_at = now
+                    device_model.runtime_updated_at = now
                 self._expire_device_commands(session, now, device_id=str(device_id))
                 stale_before = now - DEVICE_COMMAND_REDELIVER_AFTER
                 models = session.scalars(

@@ -136,6 +136,7 @@ object SmsInboxSubscriptionLookup {
             val active = sm.activeSubscriptionInfoList
             active?.firstOrNull { it.subscriptionId == matchedSubId }?.simSlotIndex
                 ?.takeIf { it >= 0 }
+                ?: SubscriptionManager.getSlotIndex(matchedSubId).takeIf { it >= 0 && it < 100 }
         }.getOrNull()
         return EnrichedSubscription(matchedSubId, slot)
     }

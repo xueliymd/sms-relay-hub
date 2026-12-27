@@ -298,6 +298,12 @@ export default function App() {
     [messageDeviceId, messagePhoneOptions],
   );
 
+  const deviceById = useMemo(() => {
+    const map = new Map<string, Device>();
+    for (const device of devices) map.set(device.id, device);
+    return map;
+  }, [devices]);
+
   useEffect(() => {
     if (!connected || !adminToken.trim() || hasMessageFilters) return undefined;
     let active = true;
@@ -746,7 +752,14 @@ export default function App() {
         ),
       );
       resetSimEditor();
-      setNotice("设备手机号已保存");
+      // 保存后平台会自动补算该设备此前「未设置」的短信接收号码，前端同步拉一次最新结果。
+      try {
+        const latestMessages = await adminRequest<Message[]>("/api/v1/admin/messages", adminToken);
+        if (Array.isArray(latestMessages)) setMessages(latestMessages);
+      } catch {
+        // 列表稍后手动刷新也会更新，不影响保存结果。
+      }
+      setNotice("设备手机号已保存，该设备未设置号码的历史短信已按规则自动补算");
     } catch (error) {
       if (generation !== simRequestGeneration.current) return;
       setNotice(`手机号保存失败：${error instanceof Error ? error.message : "unknown_error"}`);
@@ -1331,7 +1344,7 @@ export default function App() {
                   </>
                 )}
               </div>
-              <DataTable headers={[...(bulkMessageMode ? ["选择"] : []), "短信时间", "接收时间", "接收号码", "发送方", "内容", "状态", "操作"]} empty="暂无消息">
+              <DataTable headers={[...(bulkMessageMode ? ["选择"] : []), "短信时间", "接收时间", "来源设备", "接收号码", "发送方", "内容", "状态", "操作"]} empty="暂无消息">
                 {messages.map((message) => (
                   <tr key={message.id}>
                     {bulkMessageMode && (
@@ -1346,6 +1359,19 @@ export default function App() {
                     )}
                     <td>{formatTime(message.message_date ?? message.received_at)}</td>
                     <td>{formatTime(message.received_at)}</td>
+                    <td>
+                      {(() => {
+                        const sourceDevice = deviceById.get(message.device_id);
+                        const isRoot = sourceDevice?.client_type === "root_module" || message.source === "root_module";
+                        const kind = isRoot ? "Root模块" : message.source === "android_app" ? "App" : (message.source || "设备");
+                        return (
+                          <>
+                            <div>{sourceDevice ? sourceDevice.name : `${message.device_id.slice(0, 8)}…`}</div>
+                            <small className="muted" title={`来源设备 ID：${message.device_id}`}>{kind}</small>
+                          </>
+                        );
+                      })()}
+                    </td>
                     <td><code>{message.receiving_phone_masked ?? "未设置"}</code></td>
                     <td>{message.sender}</td>
                     <td className="message-body">{message.body ?? "已按保留策略清理"}</td>
@@ -1542,7 +1568,7 @@ export default function App() {
             {simLoading && simProfiles.length === 0 ? (
               <p className="empty-state">正在加载设备手机号</p>
             ) : (
-              <DataTable headers={["SIM", "手机号", "操作"]} empty="尚未检测到设备 SIM">
+              <DataTable headers={["SIM", "手机号", "运营商 / 来源", "操作"]} empty="尚未检测到设备 SIM">
                 {simProfiles.map((profile) => (
                   <tr key={profile.slot_index}>
                     <td>
@@ -1554,6 +1580,10 @@ export default function App() {
                       </small>
                     </td>
                     <td><code>{profile.phone_number_masked ?? "未设置"}</code></td>
+                    <td>
+                      <div>{profile.carrier_name ?? "—"}</div>
+                      <small className="muted">{profile.source === "manual" ? "手动绑定" : "自动识别"}</small>
+                    </td>
                     <td className="row-actions">
                       <button className="icon-button" onClick={() => editSimProfile(profile)} disabled={simLoading} title="编辑手机号" aria-label={`编辑 SIM ${profile.slot_index + 1} 手机号`}>
                         <Pencil size={17} />
@@ -1566,6 +1596,11 @@ export default function App() {
                 ))}
               </DataTable>
             )}
+            <p className="section-note" style={{ marginTop: 10 }}>
+              说明：手机号与 SIM 档案按「来源设备」独立保存——同一台手机若同时跑了 Root 模块和安卓 App，会对应两条不同的设备记录，互不同步。
+              采集端 App 会在首次配置及检测到卡槽或号码变化时自动上报 SIM；若设备在线但仍无 SIM 或号码为空，通常是 MIUI「获取手机信息 / 隐私保护（返回空数据）」未允许，
+              可在手机 App 的「SIM 号码权限」里一键跳转开启。手动绑定手机号后，该设备历史「未设置」的短信会自动按卡槽补算。
+            </p>
 
             {simEditorOpen && (
               <div className="sim-editor" aria-label={simEditingSlot === null ? "设置设备手机号" : "编辑设备手机号"}>

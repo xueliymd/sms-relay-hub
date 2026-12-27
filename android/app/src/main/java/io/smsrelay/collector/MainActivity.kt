@@ -790,6 +790,8 @@ class MainActivity : Activity() {
         super.onResume()
         BackgroundRuntime.applyHideFromRecents(this)
         runCatching { SmsInboxObserverController.refresh(this) }
+        // 从系统权限页返回前台时做一次 SIM 指纹比对（内容没变不发包；开启 10032/号码权限后立即可读）。
+        runCatching { SimProfileReporter.scheduleCheck(this) }
         refreshStatus()
         refreshUpdateStatus()
         // System settings (notification access / accessibility) persist asynchronously; re-check
@@ -1936,7 +1938,9 @@ class MainActivity : Activity() {
         val miuiNotifyOk = SmsDeliveryRestriction.isMiuiNotificationSmsAllowed(this)
         val dbEnabled = RcsFallbackSettings.isDbObserverEnabled(this) &&
             isGranted(Manifest.permission.READ_SMS)
-        val simOk = optionalPhoneMetadataPermissions().all { isGranted(it) }
+        val simPermsGranted = optionalPhoneMetadataPermissions().all { isGranted(it) }
+        val simPrivacyBlocked = SmsDeliveryRestriction.isSimReadBlockedByPrivacy(this)
+        val simOk = simPermsGranted && !simPrivacyBlocked
         val notifOk = !BackgroundRuntime.needsNotificationPermission(Build.VERSION.SDK_INT) ||
             BackgroundRuntime.hasNotificationPermission(this)
         val batteryOk = BackgroundRuntime.isIgnoringBatteryOptimizations(this)
@@ -1999,7 +2003,11 @@ class MainActivity : Activity() {
         items.add(
             PermissionQuickSpec.ChecklistEntry(
                 PermissionQuickSpec.PERM_SIM, "电话 / SIM 号码权限", simOk,
-                if (simOk) "已开启" else "未开启（影响双卡自动识别）",
+                when {
+                    simOk -> "已开启"
+                    simPrivacyBlocked -> "被 MIUI 隐私保护拦截（点按开启）"
+                    else -> "未开启（影响双卡自动识别）"
+                },
             ),
         )
         items.add(
@@ -2434,17 +2442,26 @@ class MainActivity : Activity() {
             else -> "SIM 号码权限未授予（点按直接弹系统授权框）"
         }
         if (!state) return "$head\n授予后可读取卡槽、运营商与 SIM 绑定号码（免短信权限也能读）"
+        if (SmsDeliveryRestriction.isSimReadBlockedByPrivacy(this)) {
+            return "$head\n⚠ MIUI 隐私保护正在拦截 SIM 真实数据（10032 返回空数据），点按去开启"
+        }
         val simLines = runCatching {
-            val sm = getSystemService(android.telephony.SubscriptionManager::class.java)
-            val list = sm?.activeSubscriptionInfoList.orEmpty()
-            list.sortedBy { it.simSlotIndex }.map { info ->
-                val slotLabel = if (info.simSlotIndex >= 0) "卡${info.simSlotIndex + 1}" else "sub${info.subscriptionId}"
-                val carrier = info.carrierName?.toString()?.takeIf { it.isNotBlank() } ?: "未知运营商"
-                val num = runCatching { info.number?.toString()?.trim().orEmpty() }.getOrDefault("")
+            val list = SubscriptionSnapshotProvider(this).captureActiveSimList()
+            list.map { info ->
+                val slotLabel = "卡${(info.slotIndex ?: 0) + 1}"
+                val carrier = info.carrierName?.takeIf { it.isNotBlank() } ?: "未知运营商"
+                val num = info.phoneNumber.orEmpty()
                 if (num.isNotEmpty()) "$slotLabel：$carrier $num" else "$slotLabel：$carrier（SIM 未写入号码）"
             }
         }.getOrDefault(emptyList())
-        return if (simLines.isNotEmpty()) "$head\n" + simLines.joinToString(" · ") else head
+        val baseText = if (simLines.isNotEmpty()) "$head\n" + simLines.joinToString(" · ") else head
+        val numberHidden = SmsDeliveryRestriction.isMiuiOperatorNumberAllowed(this) == false &&
+            simLines.none { line -> line.matches(Regex(".*\\d{5,}.*")) }
+        return if (numberHidden) {
+            "$baseText\n提示：本机号码隐私开关（10039）未设为「允许」，点按可开启自动读取号码"
+        } else {
+            baseText
+        }
     }
 
     private fun accessibilityStatusSummary(): String {
@@ -2705,6 +2722,11 @@ class MainActivity : Activity() {
                 !SmsDeliveryRestriction.isMiuiNotificationSmsAllowed(this)
             ) {
                 missingItems.add("MIUI 通知类短信权限（服务号短信读取）" to PermissionQuickSpec.PERM_MIUI_NOTIFY_SMS)
+            }
+            if (isGranted(Manifest.permission.READ_PHONE_STATE) &&
+                SmsDeliveryRestriction.isSimReadBlockedByPrivacy(this)
+            ) {
+                missingItems.add("MIUI SIM 隐私保护拦截（开启后才能读出卡槽/手机号）" to PermissionQuickSpec.PERM_SIM)
             }
             if (BackgroundRuntime.needsNotificationPermission(Build.VERSION.SDK_INT) &&
                 !BackgroundRuntime.hasNotificationPermission(this)

@@ -83,8 +83,29 @@ class QuickPermissionController(
                 val missing = perms.filterNot { isGranted(it) }.toTypedArray()
                 if (missing.isNotEmpty()) {
                     requestPermissions(missing, OPTIONAL_PHONE_REQUEST)
+                } else if (SmsDeliveryRestriction.isSimReadBlockedByPrivacy(activity)) {
+                    showMiuiRealPhoneStateDialog()
                 } else {
-                    showInfoDialog("电话 / SIM 号码权限已全部授予", "可正常读取卡槽状态与本机号码信息。")
+                    val simSummary = runCatching {
+                        SubscriptionSnapshotProvider(activity).captureActiveSimList()
+                    }.getOrDefault(emptyList())
+                    val miuiNumberAllowed = SmsDeliveryRestriction.isMiuiOperatorNumberAllowed(activity)
+                    if (simSummary.isNotEmpty() && simSummary.none { !it.phoneNumber.isNullOrBlank() } && miuiNumberAllowed == false) {
+                        showMiuiPhoneNumberHiddenDialog()
+                        return
+                    }
+                    val detail = if (simSummary.isNotEmpty()) {
+                        simSummary.joinToString("\n") { item ->
+                            val carrier = item.carrierName ?: "运营商未识别"
+                            val phone = item.phoneNumber ?: "本机号码未读出（SIM 未写入号码或被隐私策略隐藏）"
+                            "卡${(item.slotIndex ?: 0) + 1}：$carrier · $phone"
+                        } + "\n\n卡槽与号码会在首次/变化时自动上报到平台；若号码为空不影响卡槽识别。"
+                    } else {
+                        "未检测到正在使用的 SIM 卡，或系统隐私策略返回了空 SIM 列表。\n\n" +
+                            "若你使用了系统「隐私替身 / 空白通行证 / 隐私保护」功能，请在系统设置中将本应用设为「真实信息」后重试。\n" +
+                            "另外部分运营商的 SIM 卡本身未写入本机号码（MSISDN），这种属于正常现象，平台可绑定一次后按卡槽自动匹配。"
+                    }
+                    showInfoDialog("电话 / SIM 号码权限已授予", detail)
                 }
             }
             PermissionQuickSpec.PERM_VOICE_GROUP -> {
@@ -236,6 +257,58 @@ class QuickPermissionController(
             Toast.LENGTH_LONG,
         ).show()
         mainHandler.postDelayed({ onStatusChanged() }, 1500L)
+    }
+
+    private fun showMiuiRealPhoneStateDialog() {
+        ModernDialog(activity, "系统正在拦截 SIM 真实数据（隐私保护）").apply {
+            addText(
+                "电话权限在系统里虽然显示「已允许」，但 MIUI / 澎湃 OS 的「隐私保护 / 返回空数据」正在拦截本应用的真实手机信息（AppOps 10032 未允许）。\n\n" +
+                    "这会导致：SIM 卡列表返回空、读不到卡槽和本机号码。\n\n" +
+                    "处理方法（任选其一，开启后返回本应用会自动重新识别并上报）：\n" +
+                    "1. 点「去系统权限页开启」→ 找到「电话 / 获取手机信息」→ 设为「允许」（不要选“仅使用时”返回空数据的隐私选项）；\n" +
+                    "2. 用电脑执行下方复制的 ADB 命令；\n" +
+                    "3. 本机已 Root 可点「Root 一键允许」。",
+                13.5f,
+            )
+            addButton("去系统权限页开启", ModernDialog.Action.PRIMARY) {
+                SmsDeliveryRestriction.openMiuiRealPhoneStatePage(activity)
+            }
+            addButton("复制 ADB 命令", ModernDialog.Action.SECONDARY) {
+                copyText(SmsDeliveryRestriction.realPhoneAdbCommand(activity))
+            }
+            addButton("Root 一键允许", ModernDialog.Action.SECONDARY) {
+                Thread {
+                    val ok = SmsDeliveryRestriction.grantRealPhoneViaRootOnUserTap(activity)
+                    mainHandler.post {
+                        onStatusChanged()
+                        runCatching { SimProfileReporter.scheduleCheck(activity, force = true) }
+                        Toast.makeText(
+                            activity,
+                            if (ok) "已开启真实手机信息权限，正在重新读取 SIM 并上报" else "本机无可用 Root 或未授权，请用系统设置或 ADB",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }.start()
+            }
+            addButton("关闭", ModernDialog.Action.SUBTLE) {}
+        }.show()
+    }
+
+    private fun showMiuiPhoneNumberHiddenDialog() {
+        ModernDialog(activity, "卡槽已识别，但手机号被隐私开关隐藏").apply {
+            addText(
+                "已成功识别当前在用卡槽，但 MIUI 的「获取本机号码 / 运营商号码」（AppOps 10039）当前未设为「允许」，系统把手机号隐藏了。\n\n" +
+                    "点「去系统权限页开启」后，在本应用权限列表中找到「本机号码 / 获取手机信息 / 运营商号码」设为「允许」。开启后返回本应用，会自动重新读取号码并上报到平台（无需重启、无需重发短信）。",
+                13.5f,
+            )
+            addButton("去系统权限页开启", ModernDialog.Action.PRIMARY) {
+                SmsDeliveryRestriction.openMiuiRealPhoneStatePage(activity)
+            }
+            addButton("复制 ADB 命令", ModernDialog.Action.SECONDARY) {
+                copyText(SmsDeliveryRestriction.realPhoneAdbCommand(activity))
+            }
+            addButton("关闭", ModernDialog.Action.SUBTLE) {}
+        }.show()
     }
 
     private fun showMiuiNotificationSmsFallbackDialog() {
@@ -534,6 +607,10 @@ class QuickPermissionController(
                 (isGranted(Manifest.permission.RECEIVE_SMS) || isGranted(Manifest.permission.READ_SMS))
             ) {
                 Toast.makeText(activity, "部分短信权限未授予，可再次点击开启", Toast.LENGTH_SHORT).show()
+            } else if (requestCode == OPTIONAL_PHONE_REQUEST &&
+                SmsDeliveryRestriction.isSimReadBlockedByPrivacy(activity)
+            ) {
+                mainHandler.postDelayed({ if (!activity.isFinishing) showMiuiRealPhoneStateDialog() }, 350L)
             }
             return true
         }
