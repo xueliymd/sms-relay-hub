@@ -31,7 +31,7 @@ test("adminRequest sends the administrator token and parses JSON", async () => {
 test("adminRequest exposes a stable backend error code", async () => {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => new Response(JSON.stringify({ error: { code: "admin_auth_required" } }), {
+    vi.fn(async () => new Response(JSON.stringify({ error: { code: "admin_auth_required", message: "Admin token is invalid" } }), {
       status: 401,
       headers: { "Content-Type": "application/json" },
     })),
@@ -39,6 +39,19 @@ test("adminRequest exposes a stable backend error code", async () => {
 
   await expect(adminRequest("/api/v1/admin/runtime", "expired-token"))
     .rejects.toThrow("admin_auth_required");
+});
+
+
+test("adminRequest includes the concrete backend error message alongside code", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(JSON.stringify({
+      error: { code: "invalid_filter", message: "接收手机号只能包含数字" },
+    }), { status: 422, headers: { "Content-Type": "application/json" } })),
+  );
+
+  await expect(adminRequest("/api/v1/admin/messages", "session-token"))
+    .rejects.toThrow("invalid_filter：接收手机号只能包含数字");
 });
 
 

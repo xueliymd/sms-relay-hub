@@ -2356,7 +2356,13 @@ async def list_messages(
             offset=offset,
         )
     except ValueError as exc:
-        raise RelayError(422, "invalid_filter", str(exc)) from exc
+        detail = str(exc)
+        if detail.startswith("phone_number "):
+            detail = (
+                "接收手机号格式不正确：只能填写数字手机号（支持 +86），"
+                "不能输入汉字或字母；如需搜索短信内容，请使用「正文关键词」"
+            )
+        raise RelayError(422, "invalid_filter", detail) from exc
     states = store.get_otp_states([message.id for message in messages])
     return [
         _serialize_message(message, otp_code=(states.get(str(message.id)) or {}).get("code"))

@@ -1958,7 +1958,16 @@ class MainActivity : AppCompatActivity() {
     private fun errorText(error: Throwable): String = when (error) {
         is AdminClientException.Unauthorized -> "管理员用户名、密码或会话无效\n请求地址：" + error.url
         is AdminClientException.NetworkFailure -> "无法连接平台，请检查地址、端口、网络和 HTTPS 证书\n请求地址：" + error.url + (error.reason?.let { "\n系统原因：$it" }.orEmpty())
-        is AdminClientException.HttpFailure -> "平台请求失败，HTTP " + error.statusCode + "\n请求地址：" + error.url
+        is AdminClientException.HttpFailure -> buildString {
+            append("平台请求失败，HTTP ").append(error.statusCode)
+            val detail = when {
+                !error.serverMessage.isNullOrBlank() -> error.serverMessage
+                !error.serverCode.isNullOrBlank() -> error.serverCode
+                else -> null
+            }
+            if (!detail.isNullOrBlank()) append("\n原因：").append(detail)
+            append("\n请求地址：").append(error.url)
+        }
         is AdminClientException.InvalidResponse -> "平台返回了无法识别的数据\n请求地址：" + error.url
         is IllegalArgumentException -> error.message ?: "输入内容无效"
         else -> "操作失败：" + (error.message ?: error.javaClass.simpleName)

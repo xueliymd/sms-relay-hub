@@ -179,13 +179,18 @@ async function adminRequest<T>(path: string, token: string, init: RequestInit = 
   });
   if (!response.ok) {
     let code = `http_${response.status}`;
+    let detail = "";
     try {
-      const payload = (await response.json()) as { error?: { code?: string } };
+      const payload = (await response.json()) as { error?: { code?: string; message?: string } };
       code = payload.error?.code ?? code;
+      detail = typeof payload.error?.message === "string" ? payload.error.message.trim() : "";
     } catch {
-      // The UI intentionally avoids echoing arbitrary response bodies.
+      // Only surface structured backend error codes and messages, never raw HTML bodies.
     }
-    throw new Error(code);
+    if (code === "admin_auth_required" || !detail || detail === code) {
+      throw new Error(code);
+    }
+    throw new Error(`${code}：${detail}`);
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
@@ -808,18 +813,33 @@ export default function App() {
   }
 
   async function filterMessages() {
+    const rawPhoneInput = messagePhone.trim();
+    const phoneLooksNonNumeric = Boolean(rawPhoneInput) && /[^\d+\-\s]/.test(rawPhoneInput);
+    if (!messagePhoneFilterKey && phoneLooksNonNumeric && messageKeyword.trim()) {
+      setNotice("接收手机号只能填写数字手机号（支持 +86），搜索文字请填「正文关键词」；请清空接收手机号后再筛选");
+      return;
+    }
+    const redirectedKeyword = !messagePhoneFilterKey && phoneLooksNonNumeric && !messageKeyword.trim()
+      ? rawPhoneInput
+      : null;
     const params = new URLSearchParams({ limit: "100", offset: "0" });
     const selectedPhone = messagePhoneOptions.find((option) => option.key === messagePhoneFilterKey);
     if (selectedPhone) {
       params.set("device_id", selectedPhone.deviceId);
       params.set("sim_slot", String(selectedPhone.slotIndex));
-    } else if (messagePhone.trim()) {
-      params.set("phone_number", messagePhone.trim());
+    } else if (rawPhoneInput && !phoneLooksNonNumeric) {
+      params.set("phone_number", rawPhoneInput);
     }
     if (messageSender.trim()) params.set("sender", messageSender.trim());
-    if (messageKeyword.trim()) params.set("keyword", messageKeyword.trim());
+    const effectiveKeyword = redirectedKeyword ?? messageKeyword.trim();
+    if (effectiveKeyword) params.set("keyword", effectiveKeyword);
     if (messageDeviceId && !selectedPhone) params.set("device_id", messageDeviceId);
     if (messageReadStatus) params.set("read", messageReadStatus);
+    if (redirectedKeyword !== null) {
+      setMessageKeyword(redirectedKeyword);
+      setMessagePhone("");
+      setMessagePhoneFilterKey("");
+    }
     setBusy(true);
     try {
       const filtered = await adminRequest<Message[]>(
@@ -828,9 +848,19 @@ export default function App() {
       );
       setMessages(filtered);
       setSelectedMessageIds(new Set());
-      setNotice(`已筛选 ${filtered.length} 条消息`);
+      setNotice(
+        redirectedKeyword !== null
+          ? `「${redirectedKeyword}」不是手机号，已转入正文关键词筛选，命中 ${filtered.length} 条消息`
+          : `已筛选 ${filtered.length} 条消息`,
+      );
     } catch (error) {
-      setNotice(`筛选失败：${error instanceof Error ? error.message : "unknown_error"}`);
+      const msg = error instanceof Error ? error.message : "unknown_error";
+      if (msg === "admin_auth_required") {
+        disconnect();
+        setNotice("登录已过期，请重新登录");
+        return;
+      }
+      setNotice(`筛选失败：${msg}`);
     } finally {
       setBusy(false);
     }
@@ -1259,6 +1289,7 @@ export default function App() {
                   <span>接收手机号</span>
                   <input
                     value={messagePhone}
+                    placeholder="填写数字手机号；搜文字请用右侧正文关键词"
                     onChange={(event) => {
                       setMessagePhoneFilterKey("");
                       setMessagePhone(event.target.value);
@@ -1289,7 +1320,7 @@ export default function App() {
                 </label>
                 <label>
                   <span>正文关键词</span>
-                  <input value={messageKeyword} onChange={(event) => setMessageKeyword(event.target.value)} autoComplete="off" />
+                  <input value={messageKeyword} placeholder="搜索短信内容，如：驿站、取件码、123" onChange={(event) => setMessageKeyword(event.target.value)} autoComplete="off" />
                 </label>
                 <label>
                   <span>设备筛选</span>

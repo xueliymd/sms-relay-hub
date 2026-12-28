@@ -189,6 +189,28 @@ class RelayAdminClientTest {
         assertEquals("未知发件人", message.sender)
     }
 
+    @Test
+    fun httpFailureIncludesServerReason() {
+        server.enqueue(MockResponse().setResponseCode(500).setBody("Internal Server Error"))
+        val generic = assertFailsWith<AdminClientException.HttpFailure> {
+            client.messages("session", null, null, null, keyword = "123")
+        }
+        assertEquals(500, generic.statusCode)
+        assertEquals(null, generic.serverMessage)
+
+        server.enqueue(
+            MockResponse().setResponseCode(422).setBody(
+                """{"error":{"code":"invalid_filter","message":"接收手机号只能包含数字"}}"""
+            )
+        )
+        val filtered = assertFailsWith<AdminClientException.HttpFailure> {
+            client.devices("session")
+        }
+        assertEquals(422, filtered.statusCode)
+        assertEquals("invalid_filter", filtered.serverCode)
+        assertEquals("接收手机号只能包含数字", filtered.serverMessage)
+    }
+
     private fun json(body: String) = MockResponse()
         .setResponseCode(200)
         .setHeader("Content-Type", "application/json")

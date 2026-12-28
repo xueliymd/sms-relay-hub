@@ -61,7 +61,7 @@ write_env_value() {
 migrate_env_defaults() {
     # Version describes the installed source, not an operator preference. The
     # saved .env must not keep displaying an older release after replacement.
-write_env_value PLATFORM_VERSION 1.2.19
+write_env_value PLATFORM_VERSION 1.2.20
     otp_ttl=$(env_file_value OTP_TTL_SECONDS)
     if [ -z "$otp_ttl" ] || [ "$otp_ttl" = "1800" ]; then
         write_env_value OTP_TTL_SECONDS 600

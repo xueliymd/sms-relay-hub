@@ -1270,3 +1270,79 @@ test.each(["focus", "interval"])("取码记录通过 %s 自动同步领取状态
   expect(screen.getByText(/领取于/)).toBeInTheDocument();
   intervalSpy.mockRestore();
 });
+
+test("routes non-numeric text typed in 接收手机号 into keyword search instead of invalid_filter", async () => {
+  const requestedUrls: string[] = [];
+  vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    requestedUrls.push(url);
+    if (url.endsWith("/admin/login")) return jsonResponse({ token: "signed-admin-session", username: "admin", expires_at: "2026-08-22T00:00:00Z" });
+    if (url.includes("/messages")) return jsonResponse([resolvedMessage]);
+    if (url.endsWith("/devices")) return jsonResponse([device]);
+    if (url.endsWith("/otps")) return jsonResponse([]);
+    return jsonResponse({});
+  });
+  await connectAndOpenMessages();
+  requestedUrls.length = 0;
+
+  fireEvent.change(screen.getByLabelText("接收手机号"), { target: { value: "驿站" } });
+  fireEvent.click(screen.getByRole("button", { name: "筛选消息" }));
+
+  await waitFor(() => {
+    expect(screen.getByText(/已转入正文关键词筛选/)).toBeInTheDocument();
+  });
+  const filterUrl = requestedUrls.map((u) => new URL(u, "http://relay.test")).find((u) => u.pathname.endsWith("/admin/messages"));
+  expect(filterUrl).toBeDefined();
+  expect(filterUrl?.searchParams.get("keyword")).toBe("驿站");
+  expect(filterUrl?.searchParams.get("phone_number")).toBeNull();
+  expect(screen.getByLabelText("正文关键词")).toHaveValue("驿站");
+  expect(screen.getByLabelText("接收手机号")).toHaveValue("");
+});
+
+test("blocks invalid phone filter with a clear Chinese message when keyword already filled", async () => {
+  vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/admin/login")) return jsonResponse({ token: "signed-admin-session", username: "admin", expires_at: "2026-08-22T00:00:00Z" });
+    if (url.includes("/messages")) return jsonResponse([]);
+    if (url.endsWith("/devices")) return jsonResponse([device]);
+    if (url.endsWith("/otps")) return jsonResponse([]);
+    return jsonResponse({});
+  });
+  await connectAndOpenMessages();
+  const callsBefore = vi.mocked(fetch).mock.calls.length;
+
+  fireEvent.change(screen.getByLabelText("接收手机号"), { target: { value: "驿站" } });
+  fireEvent.change(screen.getByLabelText("正文关键词"), { target: { value: "取件码" } });
+  fireEvent.click(screen.getByRole("button", { name: "筛选消息" }));
+
+  await waitFor(() => {
+    expect(screen.getByText(/接收手机号只能填写数字手机号/)).toBeInTheDocument();
+  });
+  expect(vi.mocked(fetch).mock.calls.length).toBe(callsBefore);
+});
+
+test("shows backend detail message when filter fails with invalid_filter", async () => {
+  vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/admin/login")) return jsonResponse({ token: "signed-admin-session", username: "admin", expires_at: "2026-08-22T00:00:00Z" });
+    if (url.includes("/messages?")) {
+      return {
+        ok: false,
+        status: 422,
+        json: async () => ({ error: { code: "invalid_filter", message: "接收手机号格式不正确：只能填写数字手机号" } }),
+      } as Response;
+    }
+    if (url.includes("/messages")) return jsonResponse([]);
+    if (url.endsWith("/devices")) return jsonResponse([device]);
+    if (url.endsWith("/otps")) return jsonResponse([]);
+    return jsonResponse({});
+  });
+  await connectAndOpenMessages();
+
+  fireEvent.change(screen.getByLabelText("正文关键词"), { target: { value: "驿站" } });
+  fireEvent.click(screen.getByRole("button", { name: "筛选消息" }));
+
+  await waitFor(() => {
+    expect(screen.getByText(/筛选失败：invalid_filter：接收手机号格式不正确/)).toBeInTheDocument();
+  });
+});

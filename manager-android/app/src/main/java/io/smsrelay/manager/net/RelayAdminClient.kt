@@ -23,7 +23,12 @@ import java.io.IOException
 sealed class AdminClientException(message: String) : RuntimeException(message) {
     class Unauthorized(val url: String) : AdminClientException("administrator authentication failed: $url")
     class InvalidResponse(val url: String) : AdminClientException("platform returned an invalid response: $url")
-    class HttpFailure(val statusCode: Int, val url: String) : AdminClientException("platform request failed: HTTP $statusCode $url")
+    class HttpFailure(
+        val statusCode: Int,
+        val url: String,
+        val serverCode: String? = null,
+        val serverMessage: String? = null,
+    ) : AdminClientException("platform request failed: HTTP $statusCode $url")
     class NetworkFailure(val url: String, val reason: String?) : AdminClientException("platform network request failed: $url${reason?.let { " ($it)" }.orEmpty()}")
 }
 
@@ -408,7 +413,7 @@ class RelayAdminClient(
         response.use {
             val url = request.url.toString()
             if (it.code == 401 || it.code == 403) throw AdminClientException.Unauthorized(url)
-            if (!it.isSuccessful) throw AdminClientException.HttpFailure(it.code, url)
+            if (!it.isSuccessful) throw httpFailure(it.code, url, it.body?.string())
         }
     }
 
@@ -430,8 +435,8 @@ class RelayAdminClient(
         response.use {
             val url = request.url.toString()
             if (it.code == 401 || it.code == 403) throw AdminClientException.Unauthorized(url)
-            if (!it.isSuccessful) throw AdminClientException.HttpFailure(it.code, url)
             val body = it.body?.string() ?: throw AdminClientException.InvalidResponse(url)
+            if (!it.isSuccessful) throw httpFailure(it.code, url, body)
             return try {
                 parser(body)
             } catch (_: JSONException) {
@@ -440,8 +445,23 @@ class RelayAdminClient(
         }
     }
 
+    internal fun httpFailure(statusCode: Int, url: String, body: String?): AdminClientException.HttpFailure {
+        val trimmed = body?.trim().orEmpty().take(MAX_ERROR_BODY_PREVIEW)
+        if (trimmed.isEmpty()) return AdminClientException.HttpFailure(statusCode, url)
+        return try {
+            val errorObj = JSONObject(trimmed).optJSONObject("error")
+            val code = errorObj?.optString("code")?.trim()?.takeIf { it.isNotEmpty() }
+            val msg = (errorObj?.optString("message")?.trim()?.takeIf { it.isNotEmpty() })
+                ?: JSONObject(trimmed).optString("detail").trim().takeIf { it.isNotEmpty() }
+            AdminClientException.HttpFailure(statusCode, url, code, msg?.take(200))
+        } catch (_: JSONException) {
+            AdminClientException.HttpFailure(statusCode, url)
+        }
+    }
+
     private companion object {
         const val ADMIN_HEADER = "X-Admin-Token"
+        const val MAX_ERROR_BODY_PREVIEW = 4096
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         /** 与后端 SUPPORTED_DEVICE_CONTRACTS 对齐：client_type → auth_kind。 */

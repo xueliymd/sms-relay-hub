@@ -101,13 +101,20 @@ export async function adminRequest<T>(
   const response = await fetch(path, { ...init, headers });
   if (!response.ok) {
     let code = "http_" + response.status;
+    let detail = "";
     try {
-      const payload = (await response.json()) as { error?: { code?: string } };
+      const payload = (await response.json()) as { error?: { code?: string; message?: string } };
       code = payload.error?.code ?? code;
+      detail = typeof payload.error?.message === "string" ? payload.error.message.trim() : "";
     } catch {
-      code = code;
+      // keep http_<status> code when the error body is not JSON
     }
-    throw new Error(code);
+    // Keep `admin_auth_required` exact for existing session-expiry checks; include
+    // the concrete server reason for other failures instead of bare "invalid_filter".
+    if (code === "admin_auth_required" || !detail || detail === code) {
+      throw new Error(code);
+    }
+    throw new Error(`${code}：${detail}`);
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;

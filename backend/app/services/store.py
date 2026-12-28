@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import time
@@ -68,6 +69,9 @@ DEVICE_CONTRACTS = {
 CONSUMER_DEVICE_CONTRACTS = {
     "air724": ("script_api", "air724"),
 }
+
+logger = logging.getLogger(__name__)
+
 SUPPORTED_DEVICE_CONTRACTS = {**DEVICE_CONTRACTS, **CONSUMER_DEVICE_CONTRACTS}
 
 # 远程控制 v1 指令白名单。设备端每类指令有独立授权开关（默认关），
@@ -511,6 +515,80 @@ class RelayStore:
             if other_device is not None:
                 other_device.duplicate_collection_warning = True
 
+    def _message_from_model_for_list(self, model: MessageModel) -> Message:
+        """Tolerant list/search decoder: one corrupted historical row must never 500 a whole query.
+
+        Direct single-row operations (get_message / mark_message_read) stay strict.
+        Here we decode each field independently so a key-rotation leftover or damaged
+        sender/metadata blob does not erase an otherwise readable body (and vice versa).
+        """
+        sender = ""
+        body = ""
+        receiving_phone: str | None = None
+        metadata: dict[str, Any] = {}
+        if not model.redacted:
+            if model.sender_nonce and model.sender_ciphertext:
+                try:
+                    sender = self.crypto.decrypt_text(
+                        EncryptedValue(
+                            model.sender_nonce,
+                            model.sender_ciphertext,
+                            model.sender_key_version or 1,
+                        ),
+                        f"message:{model.id}:sender:v1",
+                    )
+                except (InvalidTag, ValueError, TypeError) as exc:
+                    logger.warning("unreadable sender on message %s: %s", model.id, type(exc).__name__)
+            if model.body_nonce and model.body_ciphertext:
+                try:
+                    body = self.crypto.decrypt_text(
+                        EncryptedValue(
+                            model.body_nonce,
+                            model.body_ciphertext,
+                            model.body_key_version or 1,
+                        ),
+                        f"message:{model.id}:body:v1",
+                    )
+                except (InvalidTag, ValueError, TypeError) as exc:
+                    logger.warning("unreadable body on message %s: %s", model.id, type(exc).__name__)
+            if model.receiving_phone_nonce and model.receiving_phone_ciphertext:
+                try:
+                    receiving_phone = self.crypto.decrypt_text(
+                        EncryptedValue(
+                            model.receiving_phone_nonce,
+                            model.receiving_phone_ciphertext,
+                            model.receiving_phone_key_version or 1,
+                        ),
+                        f"message:{model.id}:receiving-phone:v1",
+                    )
+                except (InvalidTag, ValueError, TypeError) as exc:
+                    logger.warning("unreadable phone on message %s: %s", model.id, type(exc).__name__)
+            metadata = self._message_metadata_safe(model)
+        return Message(
+            id=UUID(model.id),
+            device_id=UUID(model.device_id),
+            client_message_id=model.client_message_id,
+            received_at=as_utc(model.received_at),
+            sender=sender,
+            body=body,
+            source=model.source,
+            sim_slot=model.sim_slot,
+            metadata=metadata,
+            receiving_phone=receiving_phone,
+            receiving_identity_status=model.receiving_identity_status,
+            receiving_phone_lookup_hash=model.receiving_phone_lookup_hash,
+            read_at=as_utc(model.read_at) if model.read_at else None,
+            created_at=as_utc(model.created_at),
+            redacted=model.redacted,
+        )
+
+    def _message_metadata_safe(self, model: MessageModel) -> dict[str, Any]:
+        try:
+            return self._message_metadata_from_model(model)
+        except (InvalidTag, ValueError, TypeError) as exc:
+            logger.warning("unreadable metadata on message %s: %s", model.id, type(exc).__name__)
+            return {}
+
     def _message_from_model(self, model: MessageModel) -> Message:
         sender = ""
         body = ""
@@ -841,6 +919,13 @@ class RelayStore:
             model.receiving_phone_ciphertext = phone_value.ciphertext if phone_value else None
             model.receiving_phone_key_version = phone_value.key_version if phone_value else None
             model.receiving_identity_status = status
+
+    def _otp_code_safe(self, model: OtpModel) -> str | None:
+        try:
+            return self._otp_from_model(model).code
+        except (InvalidTag, ValueError, TypeError) as exc:
+            logger.warning("unreadable OTP code on message %s: %s", model.message_id, type(exc).__name__)
+            return None
 
     def _otp_from_model(self, model: OtpModel) -> Otp:
         code = ""
@@ -2289,7 +2374,13 @@ class RelayStore:
                     )
                 ).order_by(MessageModel.created_at.asc(), MessageModel.id.asc())
             if phone_number is not None:
-                normalized = normalize_phone_number(phone_number)
+                try:
+                    normalized = normalize_phone_number(phone_number)
+                except ValueError as exc:
+                    raise ValueError(
+                        "接收手机号只能包含数字（及 + 号、空格、短横线），"
+                        "当前输入了非数字内容；如需搜索短信文字，请改用「正文关键词」"
+                    ) from exc
                 statement = statement.where(
                     MessageModel.receiving_phone_lookup_hash
                     == self.crypto.lookup_digest(normalized, "receiving-phone:v1")
@@ -2354,7 +2445,7 @@ class RelayStore:
                 )
                 messages = []
                 for model in models:
-                    message = self._message_from_model(model)
+                    message = self._message_from_model_for_list(model)
                     message.otp_status = otp_by_message.get(model.id)
                     messages.append(message)
                 return messages
@@ -2399,7 +2490,7 @@ class RelayStore:
                 for model in rows:
                     last_created = model.created_at
                     last_id = model.id
-                    message = self._message_from_model(model)
+                    message = self._message_from_model_for_list(model)
                     if sender is not None and message.sender != sender:
                         continue
                     if keyword_folded is not None and keyword_folded not in (
@@ -2414,10 +2505,16 @@ class RelayStore:
 
             page_messages = matched[offset:target_count]
             if page_messages:
+                # otps.message_id is VARCHAR(36). Passing UUID objects makes SQLAlchemy's
+                # PostgreSQL dialect bind them as `...::UUID`, which raises
+                # "operator does not exist: character varying = uuid" (SQLSTATE 42883)
+                # and surfaces as HTTP 500 whenever a search actually matches rows.
+                # Always bind plain strings just like the non-keyword branch above.
+                page_ids = [str(m.id) for m in page_messages]
                 otp_by_message = dict(
                     session.execute(
                         select(OtpModel.message_id, OtpModel.status).where(
-                            OtpModel.message_id.in_([m.id for m in page_messages])
+                            OtpModel.message_id.in_(page_ids)
                         )
                     ).all()
                 )
@@ -2696,7 +2793,7 @@ class RelayStore:
             deliverable = model.status == "available" and as_utc(model.expires_at) > now
             states[model.message_id] = {
                 "status": model.status,
-                "code": self._otp_from_model(model).code if deliverable else None,
+                "code": self._otp_code_safe(model) if deliverable else None,
             }
         return states
 
