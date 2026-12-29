@@ -8,6 +8,7 @@ import java.time.format.DateTimeFormatter
 
 object MessageTime {
     private val displayFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+    private val shortDisplayFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
 
     fun format(
         value: String?,
@@ -20,6 +21,17 @@ object MessageTime {
             rawValue.isNotEmpty() -> rawValue
             else -> "未知时间"
         }
+    }
+
+    /** Compact list-row timestamp: MM-dd HH:mm:ss; null/blank shows 未上线. */
+    fun formatShort(
+        value: String?,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): String {
+        val rawValue = value?.trim().orEmpty()
+        if (rawValue.isEmpty()) return "未上线"
+        val instant = parse(rawValue, zoneId) ?: return rawValue
+        return instant.atZone(zoneId).format(shortDisplayFormatter)
     }
 
     fun parse(

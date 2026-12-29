@@ -15,8 +15,14 @@ from uuid import UUID
 from fastapi import APIRouter, Body, Header, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from app.core.admin_auth import parse_admin_session
 from app.core.config import settings
 from app.core.errors import RelayError
+from app.core.manager_login_ticket import (
+    DEFAULT_TTL_SECONDS as MANAGER_LOGIN_TICKET_TTL_SECONDS,
+    TICKET_TYPE as MANAGER_LOGIN_TICKET_TYPE,
+    ManagerLoginTicketStore,
+)
 from app.core.redaction import mask_phone_number as _mask_phone_number
 from app.core.redaction import scrub_metadata
 from app.db.models import utc_now
@@ -108,6 +114,8 @@ class _FailedScriptAuthLimiter:
 
 
 script_auth_limiter = _FailedScriptAuthLimiter()
+manager_login_tickets = ManagerLoginTicketStore()
+manager_login_limiter = _FailedScriptAuthLimiter(max_failures=10, lock_seconds=300)
 
 
 class _WebSocketFrameTooLarge(ValueError):
@@ -844,6 +852,69 @@ async def admin_login(payload: Any = Body(...)) -> dict[str, Any]:
     if account is None:
         raise RelayError(401, "admin_auth_required", "Username or password is invalid")
     return _admin_session_response(*account)
+
+
+@router.post("/admin/manager-login-qr")
+async def create_manager_login_qr(
+    request: Request,
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    require_admin(x_admin_token)
+    subject: tuple[str, str, int] | None = None
+    if x_admin_token:
+        claims = parse_admin_session(x_admin_token)
+        if claims is not None:
+            subject = (claims.account_id, claims.username, claims.session_version)
+    if subject is None:
+        subject = store.primary_admin_identity()
+    if subject is None:
+        raise RelayError(409, "admin_account_missing", "Admin account is not initialized")
+    raw_ticket, expires_at_ts = manager_login_tickets.create(*subject)
+    expires_at_iso = datetime.fromtimestamp(expires_at_ts, timezone.utc).isoformat()
+    public_origin = _public_origin(request)
+    qr_payload = {
+        "v": 1,
+        "type": MANAGER_LOGIN_TICKET_TYPE,
+        "url": public_origin,
+        "ticket": raw_ticket,
+        "expires_at": expires_at_iso,
+    }
+    return {
+        "qr_text": json.dumps(qr_payload, ensure_ascii=False, separators=(",", ":")),
+        "url": public_origin,
+        "expires_at": expires_at_iso,
+        "ttl_seconds": MANAGER_LOGIN_TICKET_TTL_SECONDS,
+    }
+
+
+@router.post("/admin/manager-login/consume")
+async def consume_manager_login_ticket(
+    request: Request,
+    payload: Any = Body(...),
+) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise RelayError(422, "invalid_manager_login_ticket", "Request body must be an object")
+    raw_ticket = payload.get("ticket")
+    if not isinstance(raw_ticket, str) or not (32 <= len(raw_ticket) <= 256):
+        raise RelayError(422, "invalid_manager_login_ticket", "ticket must be a non-empty string")
+    client_ip = _client_ip(request)
+    if manager_login_limiter.is_locked(client_ip):
+        raise RelayError(429, "too_many_requests", "扫码登录尝试过于频繁，请稍后再试")
+    subject = manager_login_tickets.consume(raw_ticket)
+    if subject is None:
+        manager_login_limiter.record_failure(client_ip)
+        raise RelayError(401, "manager_login_ticket_invalid", "登录二维码无效、已使用或已过期，请重新生成")
+    account_id, username, session_version = subject
+    token, expires_at_ts = store.issue_mobile_admin_session(account_id, username, session_version)
+    if not store.validate_admin_credential(token):
+        manager_login_limiter.record_failure(client_ip)
+        raise RelayError(401, "admin_auth_required", "管理员账号状态已变更，请重新生成登录二维码")
+    manager_login_limiter.reset(client_ip)
+    return {
+        "token": token,
+        "username": username,
+        "expires_at": datetime.fromtimestamp(expires_at_ts, timezone.utc).isoformat(),
+    }
 
 
 @router.put("/admin/account")

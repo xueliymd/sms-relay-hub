@@ -12,6 +12,7 @@ from app.core.config import settings
 
 SESSION_PREFIX = "srh_admin_v1"
 SESSION_TTL_SECONDS = 8 * 60 * 60
+MOBILE_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 password_hasher = PasswordHasher()
 
 
@@ -55,9 +56,11 @@ def issue_admin_session(
     session_version: int,
     *,
     now: int | None = None,
+    ttl_seconds: int | None = None,
 ) -> tuple[str, int]:
     issued_at = int(time.time()) if now is None else now
-    expires_at = issued_at + SESSION_TTL_SECONDS
+    effective_ttl = SESSION_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    expires_at = issued_at + effective_ttl
     payload = {
         "sub": account_id,
         "username": username,

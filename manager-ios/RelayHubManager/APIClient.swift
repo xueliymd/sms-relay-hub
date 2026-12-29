@@ -80,7 +80,7 @@ final class AppState: ObservableObject {
 
     private func send<T: Decodable>(method: String, path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil, auth: Bool = true, as type: T.Type) async throws -> T {
         let url = try makeURL(path: path, query: query)
-        var req = URLRequest(url: url, timeoutInterval: 20)
+        var req = URLRequest(url: url, timeoutInterval: 12)
         req.httpMethod = method
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.setValue("RelayHubManager-iOS/1.0", forHTTPHeaderField: "User-Agent")
@@ -133,6 +133,9 @@ final class AppState: ObservableObject {
                     passwordInput = p
                     try? await performLogin()
                 }
+            }
+            if !isLoggedIn {
+                token = ""
             }
         }
     }
@@ -193,6 +196,36 @@ final class AppState: ObservableObject {
             errorBanner = "无法连接平台，请检查平台地址"
         }
         isLoading = false
+    }
+
+    func loginWithManagerTicket(ticket: String) async {
+        let trimmedTicket = ticket.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTicket.isEmpty else {
+            errorBanner = "二维码里缺少登录票据"
+            return
+        }
+        isLoading = true
+        errorBanner = nil
+        notice = "正在通过管理端登录码登录…"
+        do {
+            let res: LoginResponse = try await send(method: "POST", path: "/api/v1/admin/manager-login/consume", body: ["ticket": trimmedTicket], auth: false, as: LoginResponse.self)
+            token = res.token
+            serverURL = normalizedBase
+            isLoggedIn = true
+            isLoading = false
+            notice = "扫码登录成功（会话有效期 30 天）"
+            await loadAll()
+        } catch let e as APIError {
+            token = ""
+            isLoading = false
+            isLoggedIn = false
+            errorBanner = "扫码登录失败：" + (e.errorDescription ?? "登录码无效或已过期")
+        } catch {
+            token = ""
+            isLoading = false
+            isLoggedIn = false
+            errorBanner = "扫码登录失败：无法连接平台，请检查网络与平台地址"
+        }
     }
 
     func logout() {

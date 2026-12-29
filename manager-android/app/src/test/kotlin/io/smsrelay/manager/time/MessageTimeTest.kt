@@ -47,4 +47,12 @@ class MessageTimeTest {
         assertEquals("未知时间", MessageTime.format(" ", shanghai))
         assertNull(MessageTime.parse("not-a-time", shanghai))
     }
+
+    @Test
+    fun formatsShortCompactListTimestamp() {
+        assertEquals("09-05 16:00:01", MessageTime.formatShort("2026-09-05T08:00:01.477121Z", shanghai))
+        assertEquals("09-05 16:00:01", MessageTime.formatShort("2026-09-05 16:00:01", shanghai))
+        assertEquals("未上线", MessageTime.formatShort(null, shanghai))
+        assertEquals("未上线", MessageTime.formatShort("  ", shanghai))
+    }
 }

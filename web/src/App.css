@@ -368,3 +368,15 @@ td code { color: #38445a; font-size: 12px; }
     grid-template-columns: 1fr;
   }
 }
+
+.topbar-actions { flex-wrap: wrap; justify-content: flex-end; }
+.topbar-login-qr-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 12px;
+  font-size: 13px;
+  line-height: 1.2;
+  white-space: nowrap;
+  border-radius: 6px;
+}

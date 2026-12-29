@@ -9,6 +9,8 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.text.TextUtils
 import android.util.Log
@@ -42,6 +44,7 @@ import io.smsrelay.manager.net.AdminMessageSocket
 import io.smsrelay.manager.net.ApiClientInfo
 import io.smsrelay.manager.net.BaseUrl
 import io.smsrelay.manager.net.RelayAdminClient
+import io.smsrelay.manager.net.defaultManagerHttpClient
 import io.smsrelay.manager.profile.PlatformProfileStore
 import io.smsrelay.manager.state.MessageKeywordFilter
 import io.smsrelay.manager.state.MessageTimeline
@@ -83,7 +86,6 @@ import io.smsrelay.manager.ui.statusPill
 import io.smsrelay.manager.ui.styleDialogButtons
 import io.smsrelay.manager.ui.styledSpinnerAdapter
 import io.smsrelay.manager.ui.uiColor
-import okhttp3.OkHttpClient
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ExecutorService
@@ -91,7 +93,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
     private val worker: ExecutorService = Executors.newCachedThreadPool()
-    private val httpClient = OkHttpClient()
+    private val httpClient = defaultManagerHttpClient()
     private val timeline = MessageTimeline(capacity = 5000)
     private lateinit var profileStore: PlatformProfileStore
     private lateinit var managerUpdateClient: ManagerAppUpdateClient
@@ -107,6 +109,19 @@ class MainActivity : AppCompatActivity() {
     private var simProfiles: Map<String, List<SimProfile>> = emptyMap()
     private var releases: Map<String, List<ReleaseEntry>> = emptyMap()
     private var deviceCommands: Map<String, List<DeviceCommand>> = emptyMap()
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var releasesLoading = false
+    private var releasesRequested = false
+    private var voiceOverviewLoading = false
+    private var voiceRequestedOnce = false
+    private var apiClientsRequested = false
+    private val simInflight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val commandsInflight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val simLoadedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private var deviceDetailDialog: AlertDialog? = null
+    private var deviceDetailRoot: LinearLayout? = null
+    private var deviceDetailDeviceId: String? = null
+    private var messageRenderRunnable: Runnable? = null
     private var voiceAsrSummary: VoiceAsrSummary? = null
     private var voicePolicies: Map<String, DeviceVoicePolicyInfo> = emptyMap()
     private var voiceMessages: List<AdminMessage> = emptyList()
@@ -192,6 +207,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        dismissDeviceDetailDialog()
+        uiHandler.removeCallbacksAndMessages(null)
         Log.i(LOG_TAG, "main activity destroyed")
         stopMessageSocket()
         worker.shutdownNow()
@@ -201,6 +218,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showLogin(status: String? = null) {
+        dismissDeviceDetailDialog()
+        uiHandler.removeCallbacksAndMessages(null)
+        releasesRequested = false
+        voiceRequestedOnce = false
+        apiClientsRequested = false
+        simInflight.clear()
+        commandsInflight.clear()
+        simLoadedAt.clear()
         stopMessageSocket()
         selectedTab = Tab.PLATFORM
         dashboard = null
@@ -347,12 +372,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadSnapshot(client: RelayAdminClient, token: String): Snapshot {
-        val runtimeInfo = client.runtime(token)
-        val deviceList = client.devices(token)
-        val releaseMap = listOf("android", "manager", "root").associateWith { platform ->
-            runCatching { client.releaseHistory(platform) }.getOrDefault(emptyList())
-        }
-        return Snapshot(runtimeInfo, deviceList, releaseMap)
+        // Fetch runtime and devices concurrently; release histories load lazily on Platform tab.
+        val runtimeFuture = worker.submit<RuntimeInfo> { client.runtime(token) }
+        val devicesFuture = worker.submit<List<AdminDevice>> { client.devices(token) }
+        val runtimeInfo = runtimeFuture.get(15, java.util.concurrent.TimeUnit.SECONDS)
+        val deviceList = devicesFuture.get(15, java.util.concurrent.TimeUnit.SECONDS)
+        return Snapshot(runtimeInfo, deviceList, releases)
     }
 
     private fun applySnapshot(snapshot: Snapshot) {
@@ -378,7 +403,7 @@ class MainActivity : AppCompatActivity() {
                 loadVoiceOverview()
             },
             onDevices = { showTab(Tab.DEVICES, preserveStatus = true, resetScroll = false) },
-            onApi = { showTab(Tab.API, preserveStatus = true, resetScroll = false) },
+            onApi = { showTab(Tab.API, preserveStatus = true, resetScroll = false); loadApiClients() },
             onLogout = ::logout,
             onRefresh = ::refreshCurrentTab,
         )
@@ -403,10 +428,7 @@ class MainActivity : AppCompatActivity() {
         disableSubDecorFitsSystemWindows()
         showTab(Tab.MESSAGES, preserveStatus = false)
         startMessageSocket()
-        loadSimProfiles()
-        loadApiClients()
-        loadDeviceCommands(devices.map { it.id })
-        loadVoiceOverview()
+        // SIM profiles, device commands, voice policies and release histories load on demand.
     }
 
     private fun showTab(tab: Tab, preserveStatus: Boolean = true, resetScroll: Boolean = false) {
@@ -414,6 +436,14 @@ class MainActivity : AppCompatActivity() {
         // filter resets pass resetScroll = true (handled in selectDevice/selectSim).
         val effectiveReset = resetScroll
         selectedTab = tab
+        when (tab) {
+            Tab.PLATFORM -> {
+                if (!releasesRequested) loadReleases()
+                if (!voiceRequestedOnce) loadVoiceOverview()
+            }
+            Tab.API -> if (!apiClientsRequested) loadApiClients()
+            else -> Unit
+        }
         dashboard?.highlightTab(tab.navLabel)
         dashboard?.configureHeader(tab.headerTitle, tab.headerSubtitle)
         val content = when (tab) {
@@ -444,24 +474,7 @@ class MainActivity : AppCompatActivity() {
                 voiceMessages = voiceMessages,
                 deviceNames = devices.associate { it.id to it.name },
             )
-            Tab.DEVICES -> DeviceScreen(
-                context = this,
-                onCreateDevice = ::showCreateDeviceDialog,
-                onRotate = ::rotateDevice,
-                onRevoke = ::revokeDevice,
-                onRestore = ::restoreDevice,
-                onPurge = ::purgeDevice,
-                onSimEdit = ::showSimEditDialog,
-                onSimDelete = ::deleteSimMapping,
-                onEnrollmentQr = ::showEnrollmentQrDialog,
-                commands = deviceCommands,
-                onSendCommand = ::sendDeviceCommand,
-                onRefreshCommands = { device -> loadDeviceCommands(listOf(device.id)) },
-                onDeleteCommand = ::deleteDeviceCommand,
-                onClearCommands = ::clearDeviceCommands,
-                onClearPlatformSms = ::clearDevicePlatformSms,
-                onOpenDevicePlatformSms = ::openDevicePlatformSms,
-            ).render(devices, simProfiles)
+            Tab.DEVICES -> buildDeviceScreen().render(devices, simProfiles)
             Tab.API -> ApiScreen(this).render(
                 requireNotNull(currentBaseUrl),
                 ::copyText,
@@ -474,6 +487,128 @@ class MainActivity : AppCompatActivity() {
         if (!preserveStatus) dashboard?.connectionText?.text = connectionLabel()
     }
 
+    private fun buildDeviceScreen(): DeviceScreen = DeviceScreen(
+        context = this,
+        onCreateDevice = ::showCreateDeviceDialog,
+        onRotate = ::rotateDevice,
+        onRevoke = ::revokeDevice,
+        onRestore = ::restoreDevice,
+        onPurge = ::purgeDevice,
+        onSimEdit = ::showSimEditDialog,
+        onSimDelete = ::deleteSimMapping,
+        onEnrollmentQr = ::showEnrollmentQrDialog,
+        commands = deviceCommands,
+        onSendCommand = ::sendDeviceCommand,
+        onRefreshCommands = { device -> loadDeviceCommands(listOf(device.id)) },
+        onDeleteCommand = ::deleteDeviceCommand,
+        onClearCommands = ::clearDeviceCommands,
+        onClearPlatformSms = ::clearDevicePlatformSms,
+        onOpenDevicePlatformSms = { device ->
+            dismissDeviceDetailDialog()
+            openDevicePlatformSms(device)
+        },
+        onOpenDeviceDetail = ::showDeviceDetailDialog,
+    )
+
+    private fun showDeviceDetailDialog(device: AdminDevice) {
+        if (isFinishing || isDestroyed) return
+        dismissDeviceDetailDialog()
+        val bodyBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(2), dp(16), dp(4))
+        }
+        renderDeviceDetailInto(bodyBox, device)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(device.name)
+            .setView(bodyBox)
+            .setNegativeButton("关闭", null)
+            .setPositiveButton("刷新详情", null)
+            .showStyled()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            loadSimProfiles(listOf(device.id), force = true)
+            loadDeviceCommands(listOf(device.id))
+        }
+        dialog.setOnDismissListener {
+            if (deviceDetailDialog === dialog) {
+                deviceDetailDialog = null
+                deviceDetailRoot = null
+                deviceDetailDeviceId = null
+            }
+        }
+        deviceDetailDialog = dialog
+        deviceDetailRoot = bodyBox
+        deviceDetailDeviceId = device.id
+        loadSimProfiles(listOf(device.id), force = false)
+        loadDeviceCommands(listOf(device.id))
+    }
+
+    private fun renderDeviceDetailInto(rootBox: LinearLayout, device: AdminDevice) {
+        rootBox.removeAllViews()
+        rootBox.addView(
+            buildDeviceScreen().buildDetailBody(device, simProfiles[device.id].orEmpty()),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+    }
+
+    /** Refresh open detail dialog in place (preserves scroll inside dialog and underlying list). */
+    private fun refreshOpenDeviceDetail() {
+        val dialog = deviceDetailDialog ?: return
+        if (!dialog.isShowing) return
+        val id = deviceDetailDeviceId ?: return
+        val fresh = devices.firstOrNull { it.id == id } ?: run {
+            dismissDeviceDetailDialog()
+            return
+        }
+        dialog.setTitle(fresh.name)
+        deviceDetailRoot?.let { renderDeviceDetailInto(it, fresh) }
+    }
+
+    private fun dismissDeviceDetailDialog() {
+        deviceDetailDialog?.setOnDismissListener(null)
+        deviceDetailDialog?.dismiss()
+        deviceDetailDialog = null
+        deviceDetailRoot = null
+        deviceDetailDeviceId = null
+    }
+
+    private fun loadReleases() {
+        if (releasesLoading) return
+        val client = currentClient ?: return
+        val token = currentToken ?: return
+        releasesLoading = true
+        releasesRequested = true
+        val platforms = listOf("android", "manager", "root")
+        val tasks = platforms.associateWith { p ->
+            worker.submit<List<ReleaseEntry>> {
+                runCatching { client.releaseHistory(p) }.getOrDefault(emptyList())
+            }
+        }
+        worker.execute {
+            val loaded = platforms.associateWith { p ->
+                runCatching { tasks.getValue(p).get(15, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
+            }
+            runOnUiThread {
+                releasesLoading = false
+                if (client !== currentClient || token != currentToken) return@runOnUiThread
+                releases = loaded
+                if (selectedTab == Tab.PLATFORM) {
+                    showTab(Tab.PLATFORM, preserveStatus = true, resetScroll = false)
+                }
+            }
+        }
+    }
+
+    private fun scheduleMessageListRender(session: UUID?, deviceId: String?, simSlot: Int?) {
+        if (selectedTab != Tab.MESSAGES) return
+        messageRenderRunnable?.let { uiHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (socketIsCurrent(session, deviceId, simSlot) && selectedTab == Tab.MESSAGES) {
+                showTab(Tab.MESSAGES, preserveStatus = true, resetScroll = false)
+            }
+        }
+        messageRenderRunnable = r
+        uiHandler.postDelayed(r, 100)
+    }
     private fun platformOverview(): View {
         val root = pageContent(this)
         val runtimeInfo = runtime
@@ -603,7 +738,7 @@ class MainActivity : AppCompatActivity() {
                 secondaryButton(this, "查看发布页") { openManagerReleasePage() }.apply {
                     contentDescription = "在浏览器中查看平台发布历史"
                 },
-                secondaryButton(this, "刷新版本记录") { refreshDashboardData() }.apply {
+                secondaryButton(this, "刷新版本记录") { refreshDashboardData(); loadReleases() }.apply {
                     contentDescription = "刷新平台状态与版本历史"
                 },
             ),
@@ -736,18 +871,27 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(64), dp(40))
         }
 
-    private fun loadSimProfiles() {
+    private fun loadSimProfiles(deviceIds: List<String>, force: Boolean = false) {
         val client = currentClient ?: return
         val token = currentToken ?: return
-        val snapshotDevices = devices
-        worker.execute {
-            val loaded = snapshotDevices.associate { device ->
-                device.id to runCatching { client.simProfiles(token, device.id) }.getOrDefault(emptyList())
-            }
-            runOnUiThread {
-                if (client !== currentClient || token != currentToken) return@runOnUiThread
-                simProfiles = loaded
-                if (selectedTab == Tab.DEVICES) showTab(Tab.DEVICES)
+        val nowMs = System.currentTimeMillis()
+        val toLoad = deviceIds.distinct().filter { id ->
+            val fresh = simProfiles.containsKey(id) && (nowMs - (simLoadedAt[id] ?: 0L) < 15_000L)
+            if (!force && fresh) return@filter false
+            simInflight.add(id)
+        }
+        for (id in toLoad) {
+            worker.execute {
+                val result = runCatching { client.simProfiles(token, id) }
+                runOnUiThread {
+                    simInflight.remove(id)
+                    if (client !== currentClient || token != currentToken) return@runOnUiThread
+                    result.onSuccess { list ->
+                        simProfiles = simProfiles + (id to list)
+                        simLoadedAt[id] = System.currentTimeMillis()
+                    }
+                    refreshOpenDeviceDetail()
+                }
             }
         }
     }
@@ -773,7 +917,6 @@ class MainActivity : AppCompatActivity() {
                         resetMessageHistory()
                         restartMessageSocket()
                     }
-                    loadSimProfiles()
                     if (selectedDeviceId != previousDeviceId && messageKeyword.isNotBlank()) {
                         searchMessages(messageKeyword)
                         return@onSuccess
@@ -796,12 +939,15 @@ class MainActivity : AppCompatActivity() {
         when (selectedTab) {
             Tab.VOICE -> loadVoiceOverview()
             Tab.API -> loadApiClients()
-            Tab.DEVICES -> loadDeviceCommands(devices.map { it.id })
+            Tab.DEVICES -> deviceDetailDeviceId?.let { id ->
+                loadSimProfiles(listOf(id), force = true)
+                loadDeviceCommands(listOf(id))
+            }
             Tab.MESSAGES -> {
                 restartMessageSocket()
                 if (messageKeyword.isNotBlank()) searchMessages(messageKeyword)
             }
-            Tab.PLATFORM -> Unit
+            Tab.PLATFORM -> loadReleases()
         }
     }
 
@@ -1278,7 +1424,6 @@ class MainActivity : AppCompatActivity() {
                         if (socketIsCurrent(socketSession, deviceId, simSlot)) {
                             connectionState = state
                             dashboard?.connectionText?.text = connectionLabel()
-                            if (selectedTab == Tab.MESSAGES) showTab(Tab.MESSAGES)
                             if (state == ConnectionState.AUTHENTICATION_FAILED) handleExpiredSession()
                         }
                     }
@@ -1300,9 +1445,7 @@ class MainActivity : AppCompatActivity() {
                                 searchResults = merged
                             }
                         }
-                        if (selectedTab == Tab.MESSAGES) {
-                            showTab(Tab.MESSAGES)
-                        }
+                        scheduleMessageListRender(socketSession, deviceId, simSlot)
                     }
                 }
             },
@@ -1377,15 +1520,15 @@ class MainActivity : AppCompatActivity() {
         val token = currentToken ?: return
         worker.execute {
             val newDevices = runCatching { client.devices(token) }.getOrDefault(devices)
-            val newProfiles = newDevices.associate { device ->
-                device.id to runCatching { client.simProfiles(token, device.id) }.getOrDefault(emptyList())
-            }
             runOnUiThread {
                 if (client !== currentClient || token != currentToken) return@runOnUiThread
                 devices = newDevices
-                simProfiles = newProfiles
                 dashboard?.connectionText?.text = notice
-                showTab(Tab.DEVICES)
+                if (selectedTab == Tab.DEVICES) {
+                    showTab(Tab.DEVICES, preserveStatus = true, resetScroll = false)
+                }
+                refreshOpenDeviceDetail()
+                deviceDetailDeviceId?.let { id -> loadSimProfiles(listOf(id), force = true) }
             }
         }
     }
@@ -1666,7 +1809,8 @@ class MainActivity : AppCompatActivity() {
             runAdminOp({ client, token -> client.createDeviceCommand(token, device.id, commandType) }) { command ->
                 deviceCommands = deviceCommands + (device.id to (listOf(command) + deviceCommands[device.id].orEmpty()))
                 dashboard?.connectionText?.text = "「$label」已下发，等待设备领取执行：约 20 秒一次（最长不超过约 1 分钟）"
-                showTab(Tab.DEVICES)
+                if (selectedTab == Tab.DEVICES) showTab(Tab.DEVICES, preserveStatus = true, resetScroll = false)
+                refreshOpenDeviceDetail()
                 loadDeviceCommands(listOf(device.id))
             }
         }
@@ -1771,8 +1915,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadVoiceOverview() {
+        if (voiceOverviewLoading) return
         val client = currentClient ?: return
         val token = currentToken ?: return
+        voiceOverviewLoading = true
+        voiceRequestedOnce = true
         val targets = devices.filter { it.active && supportsVoicePolicy(it.clientType) }
         worker.execute {
             val asr = runCatching { client.voiceAsrSettings(token) }.getOrNull()
@@ -1781,6 +1928,7 @@ class MainActivity : AppCompatActivity() {
             }.filterValues { it != null }.mapValues { it.value!! }
             val msgs = runCatching { client.voiceMessages(token, 30) }.getOrDefault(emptyList())
             runOnUiThread {
+                voiceOverviewLoading = false
                 if (client !== currentClient || token != currentToken) return@runOnUiThread
                 if (asr != null) voiceAsrSummary = asr
                 voicePolicies = voicePolicies + policies
@@ -1824,19 +1972,24 @@ class MainActivity : AppCompatActivity() {
         if (deviceIds.isEmpty()) return
         val client = currentClient ?: return
         val token = currentToken ?: return
-        worker.execute {
-            val loaded = deviceIds.associateWith { id ->
-                runCatching { client.deviceCommands(token, id) }.getOrDefault(emptyList())
-            }
-            runOnUiThread {
-                if (client !== currentClient || token != currentToken) return@runOnUiThread
-                deviceCommands = deviceCommands + loaded
-                if (selectedTab == Tab.DEVICES) showTab(Tab.DEVICES)
+        val toLoad = deviceIds.distinct().filter { id -> commandsInflight.add(id) }
+        for (id in toLoad) {
+            worker.execute {
+                val result = runCatching { client.deviceCommands(token, id) }
+                runOnUiThread {
+                    commandsInflight.remove(id)
+                    if (client !== currentClient || token != currentToken) return@runOnUiThread
+                    result.onSuccess { list ->
+                        deviceCommands = deviceCommands + (id to list)
+                    }
+                    refreshOpenDeviceDetail()
+                }
             }
         }
     }
 
     private fun loadApiClients() {
+        apiClientsRequested = true
         val client = currentClient ?: return
         val token = currentToken ?: return
         worker.execute {

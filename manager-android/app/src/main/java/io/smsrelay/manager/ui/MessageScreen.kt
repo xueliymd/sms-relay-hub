@@ -431,16 +431,37 @@ class MessageScreen(
     private fun refreshSpinners() {
         suppressSpinnerCallbacks = true
         val activeDevices = devices.filter { it.active }
-        deviceLabels.clear()
-        deviceLabels.add("全部设备")
-        activeDevices.forEach { device -> deviceLabels.add(device.name) }
-        deviceAdapter.notifyDataSetChanged()
+        val nextLabels = mutableListOf("全部设备")
+        activeDevices.forEach { device -> nextLabels.add(device.name) }
+        if (nextLabels != deviceLabels) {
+            deviceLabels.clear()
+            deviceLabels.addAll(nextLabels)
+            deviceAdapter.notifyDataSetChanged()
+        }
         deviceSpinner.setSelection(
             selectedDeviceId?.let { id -> activeDevices.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.plus(1) } ?: 0,
             false,
         )
         simSpinner.setSelection(listOf<Int?>(null, 0, 1).indexOf(selectedSimSlot).coerceAtLeast(0), false)
         suppressSpinnerCallbacks = false
+    }
+
+    private class MessageRowHolder(
+        val outer: LinearLayout,
+        val sender: TextView,
+        val subTitle: TextView,
+        val status: TextView,
+        val timeLine: TextView,
+        val body: TextView,
+        val otpRow: LinearLayout,
+        val otpText: TextView,
+        val otpCopyButton: Button,
+        val copyBodyBtn: Button,
+        val readBtn: Button,
+        val deleteBtn: Button,
+    ) {
+        var message: AdminMessage? = null
+        var deviceName: String = ""
     }
 
     private inner class MessageAdapter(
@@ -462,20 +483,20 @@ class MessageScreen(
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             val message = getItem(position)
             val deviceName = devices.firstOrNull { it.id == message.deviceId }?.name ?: message.deviceId
-            return messageItem(message, deviceName)
+            val reused = convertView?.tag as? MessageRowHolder
+            val holder = reused ?: createHolder()
+            val rowView = reused?.outer ?: holder.outer
+            rowView.tag = holder
+            bind(holder, message, deviceName)
+            return rowView
         }
 
-        private fun messageItem(message: AdminMessage, deviceName: String): View {
+        private fun createHolder(): MessageRowHolder {
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
                 background = roundedBg(context, UiColors.SURFACE, UiColors.BORDER, 16)
-                setOnLongClickListener {
-                    showMessageActionMenu(message, deviceName)
-                    true
-                }
             }
-
             val header = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -487,113 +508,156 @@ class MessageScreen(
                 },
             )
             val titleBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            titleBox.addView(TextView(context).apply {
-                text = message.sender
+            val sender = TextView(context).apply {
                 textSize = 15.5f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(uiColor(UiColors.TEXT_PRIMARY))
                 includeFontPadding = false
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-            })
-            val simLabel = message.simSlot?.let { "SIM${it + 1}" } ?: "未知 SIM"
-            titleBox.addView(TextView(context).apply {
-                text = "$deviceName · $simLabel"
+            }
+            val subTitle = TextView(context).apply {
                 textSize = 12f
                 setTextColor(uiColor(UiColors.TEXT_MUTED))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(0, context.dp(4), 0, 0)
-            })
+            }
+            titleBox.addView(sender)
+            titleBox.addView(subTitle)
             header.addView(titleBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            val unread = message.readAt == null
+            val status = statusPill(context, "未读", BadgeTone.BLUE)
             header.addView(
-                statusPill(context, if (unread) "未读" else "已读", if (unread) BadgeTone.BLUE else BadgeTone.GRAY),
+                status,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginStart = context.dp(8)
                 },
             )
             card.addView(header)
 
-            val messageTime = MessageTime.format(message.messageDate ?: message.receivedAt)
-            card.addMatch(
-                TextView(context).apply {
-                    text = "$messageTime · 接收 ${message.receivingPhoneMasked ?: "未识别号码"}"
-                    textSize = 12f
-                    setTextColor(uiColor(UiColors.TEXT_MUTED))
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                },
-                topMarginDp = 8,
-            )
-
-            card.addMatch(
-                TextView(context).apply {
-                    text = message.body ?: "短信正文已清理"
-                    textSize = 14.5f
-                    setTextColor(uiColor(if (message.body.isNullOrBlank()) UiColors.TEXT_MUTED else UiColors.TEXT_PRIMARY))
-                    setLineSpacing(context.dp(2).toFloat(), 1.1f)
-                    setTextIsSelectable(true)
-                },
-                topMarginDp = 6,
-            )
-
-            val otpCode = message.otpCode
-            if (!otpCode.isNullOrBlank()) {
-                val otpRow = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(context.dp(11), context.dp(8), context.dp(8), context.dp(8))
-                    background = roundedBg(context, UiColors.PRIMARY_SOFT, "#DBEAFE", 12)
-                    setOnClickListener { onCopy(otpCode) }
-                }
-                otpRow.addView(
-                    ImageView(context).apply {
-                        setImageResource(R.drawable.ic_key)
-                        imageTintList = ColorStateList.valueOf(uiColor(UiColors.PRIMARY))
-                    },
-                    LinearLayout.LayoutParams(context.dp(20), context.dp(20)).apply {
-                        marginEnd = context.dp(8)
-                    },
-                )
-                otpRow.addView(
-                    TextView(context).apply {
-                        text = "验证码 $otpCode"
-                        textSize = 15.5f
-                        setTypeface(null, Typeface.BOLD)
-                        setTextColor(uiColor(UiColors.PRIMARY_DARK))
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    },
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-                )
-                otpRow.addView(
-                    compactButton(context, "复制") { onCopy(otpCode) }.apply {
-                        contentDescription = "复制验证码 $otpCode"
-                    },
-                    LinearLayout.LayoutParams(context.dp(64), context.dp(40)).apply {
-                        marginStart = context.dp(8)
-                    },
-                )
-                card.addMatch(otpRow, topMarginDp = 8)
+            val timeLine = TextView(context).apply {
+                textSize = 12f
+                setTextColor(uiColor(UiColors.TEXT_MUTED))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
+            card.addMatch(timeLine, topMarginDp = 8)
 
-            val buttons = mutableListOf<Button>()
-            val body = message.body
-            if (!body.isNullOrBlank()) {
-                buttons.add(compactButton(context, "复制短信") { onCopy(body) })
+            val body = TextView(context).apply {
+                textSize = 14.5f
+                setLineSpacing(context.dp(2).toFloat(), 1.1f)
+                setTextIsSelectable(true)
             }
-            buttons.add(
-                compactButton(context, if (unread) "标为已读" else "标为未读") { onToggleRead(message) },
-            )
-            buttons.add(compactDangerButton(context, "删除") { onDelete(message) })
-            card.addMatch(buttonRow(context, *buttons.toTypedArray()), topMarginDp = 6)
+            card.addMatch(body, topMarginDp = 6)
 
-            return LinearLayout(context).apply {
+            val otpText = TextView(context).apply {
+                textSize = 15.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(uiColor(UiColors.PRIMARY_DARK))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val otpCopyButton = compactButton(context, "复制") {}
+            val otpRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(context.dp(11), context.dp(8), context.dp(8), context.dp(8))
+                background = roundedBg(context, UiColors.PRIMARY_SOFT, "#DBEAFE", 12)
+            }
+            otpRow.addView(
+                ImageView(context).apply {
+                    setImageResource(R.drawable.ic_key)
+                    imageTintList = ColorStateList.valueOf(uiColor(UiColors.PRIMARY))
+                },
+                LinearLayout.LayoutParams(context.dp(20), context.dp(20)).apply {
+                    marginEnd = context.dp(8)
+                },
+            )
+            otpRow.addView(otpText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            otpRow.addView(
+                otpCopyButton,
+                LinearLayout.LayoutParams(context.dp(64), context.dp(40)).apply {
+                    marginStart = context.dp(8)
+                },
+            )
+            card.addMatch(otpRow, topMarginDp = 8)
+
+            val copyBodyBtn = compactButton(context, "复制短信") {}
+            val readBtn = compactButton(context, "标为已读") {}
+            val deleteBtn = compactDangerButton(context, "删除") {}
+            val buttonsBox = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            listOf(copyBodyBtn, readBtn, deleteBtn).forEachIndexed { index, button ->
+                buttonsBox.addView(
+                    button,
+                    LinearLayout.LayoutParams(0, context.dp(40), 1f).apply {
+                        if (index > 0) marginStart = context.dp(8)
+                    },
+                )
+            }
+            card.addMatch(buttonsBox, topMarginDp = 6)
+
+            val outer = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(0, 0, 0, context.dp(10))
                 addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             }
+            val holder = MessageRowHolder(
+                outer, sender, subTitle, status, timeLine, body,
+                otpRow, otpText, otpCopyButton, copyBodyBtn, readBtn, deleteBtn,
+            )
+
+            outer.setOnLongClickListener {
+                holder.message?.let { m -> showMessageActionMenu(m, holder.deviceName) }
+                true
+            }
+            otpRow.setOnClickListener {
+                holder.message?.otpCode?.takeIf { it.isNotBlank() }?.let(onCopy)
+            }
+            otpCopyButton.setOnClickListener {
+                holder.message?.otpCode?.takeIf { it.isNotBlank() }?.let(onCopy)
+            }
+            copyBodyBtn.setOnClickListener {
+                holder.message?.body?.takeIf { b -> b.isNotBlank() }?.let(onCopy)
+            }
+            readBtn.setOnClickListener {
+                holder.message?.let(onToggleRead)
+            }
+            deleteBtn.setOnClickListener {
+                holder.message?.let(onDelete)
+            }
+            return holder
+        }
+
+        private fun bind(h: MessageRowHolder, message: AdminMessage, deviceName: String) {
+            h.message = message
+            h.deviceName = deviceName
+            h.sender.text = message.sender
+            val simLabel = message.simSlot?.let { "SIM${it + 1}" } ?: "未知 SIM"
+            h.subTitle.text = "$deviceName · $simLabel"
+            val unread = message.readAt == null
+            updateStatusPillStyle(h.status, if (unread) "未读" else "已读", if (unread) BadgeTone.BLUE else BadgeTone.GRAY)
+            val messageTime = MessageTime.format(message.messageDate ?: message.receivedAt)
+            h.timeLine.text = "$messageTime · 接收 ${message.receivingPhoneMasked ?: "未识别号码"}"
+            h.body.text = message.body ?: "短信正文已清理"
+            h.body.setTextColor(uiColor(if (message.body.isNullOrBlank()) UiColors.TEXT_MUTED else UiColors.TEXT_PRIMARY))
+
+            val otpCode = message.otpCode
+            h.otpRow.visibility = if (!otpCode.isNullOrBlank()) View.VISIBLE else View.GONE
+            if (!otpCode.isNullOrBlank()) {
+                h.otpText.text = "验证码 $otpCode"
+                h.otpCopyButton.contentDescription = "复制验证码 $otpCode"
+            }
+
+            val hasBody = !message.body.isNullOrBlank()
+            h.copyBodyBtn.visibility = if (hasBody) View.VISIBLE else View.GONE
+            (h.readBtn.layoutParams as LinearLayout.LayoutParams).let { lp ->
+                lp.marginStart = if (hasBody) context.dp(8) else 0
+                h.readBtn.layoutParams = lp
+            }
+            h.readBtn.text = if (unread) "标为已读" else "标为未读"
         }
 
         /** 参考双卡助手「云端信息」长按菜单：复制短信 / 删除本条 / 清除该设备云端全部记录。 */

@@ -3,6 +3,7 @@ package io.smsrelay.manager.ui
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -36,6 +37,7 @@ class DeviceScreen(
     private val onClearCommands: (AdminDevice) -> Unit = {},
     private val onClearPlatformSms: (AdminDevice) -> Unit = {},
     private val onOpenDevicePlatformSms: (AdminDevice) -> Unit = {},
+    private val onOpenDeviceDetail: (AdminDevice) -> Unit = {},
 ) {
     fun render(devices: List<AdminDevice>, profiles: Map<String, List<SimProfile>>): View {
         val root = pageContent(context)
@@ -84,126 +86,274 @@ class DeviceScreen(
             addCardTo(root, emptyCard)
         }
 
-        devices.forEach { device ->
-            val card = sectionCard(
-                context,
-                device.name,
-                iconRes = R.drawable.ic_devices,
-                subtitle = clientTypeLabel(device.clientType),
-                rightView = when {
-                    !device.active -> statusPill(context, "已撤销", BadgeTone.RED)
-                    device.online -> statusPill(context, "在线", BadgeTone.GREEN)
-                    else -> statusPill(context, "离线", BadgeTone.GRAY)
-                },
-            )
-            card.addMatch(
-                iconRow(
-                    context,
-                    R.drawable.ic_devices,
-                    "客户端版本 ${device.clientVersion ?: "未上报"}",
-                    "状态：${if (device.active) "已启用" else "已停用"}",
-                ),
-                topMarginDp = 6,
-            )
-            card.addView(cardDivider(context))
-            card.addMatch(
-                iconRow(
-                    context,
-                    R.drawable.ic_info,
-                    "实例 ${device.clientInstanceId ?: "未上报"}",
-                    "最近在线：${device.lastSeenAt ?: "无"}",
-                    iconTintHex = UiColors.TEXT_MUTED,
-                ),
-                topMarginDp = 0,
-            )
+        if (devices.isNotEmpty()) {
+            TextView(context).apply {
+                text = "设备列表（点击设备进入详情、SIM 映射与远程控制）"
+                textSize = 12.5f
+                setTextColor(uiColor(UiColors.TEXT_MUTED))
+                setPadding(context.dp(4), 0, 0, context.dp(6))
+            }.let { root.addView(it) }
 
-            val warnings = buildList {
-                if (device.credentialReuseWarning) add("凭据多实例")
-                if (device.duplicateCollectionWarning) add("重复采集")
+            val listCard = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, context.dp(4), 0, context.dp(4))
+                background = roundedBg(context, UiColors.SURFACE, UiColors.BORDER, 16)
+                elevation = 0f
             }
-            if (warnings.isNotEmpty()) {
-                card.addMatch(
-                    noticeBox(context, "告警：" + warnings.joinToString("、"), BadgeTone.AMBER),
-                    topMarginDp = 6,
-                )
-            }
-
-            card.addMatch(sectionTitle(context, "SIM 卡与号码映射"), topMarginDp = 8)
-            val deviceSims = profiles[device.id].orEmpty()
-            if (deviceSims.isEmpty()) {
-                card.addMatch(bodyText(context, "暂未上报 SIM 信息").apply { textSize = 12.5f }, topMarginDp = 2)
-            }
-            deviceSims.forEach { sim ->
-                val simBox = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(context.dp(10), context.dp(4), context.dp(10), context.dp(10))
-                    background = roundedBg(context, "#F8FAFC", "#EEF2F7", 12)
+            devices.forEachIndexed { index, device ->
+                if (index > 0) {
+                    listCard.addView(
+                        View(context).apply { setBackgroundColor(uiColor("#EEF2F7")) },
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(1)).apply {
+                            marginStart = context.dp(38)
+                            marginEnd = context.dp(14)
+                        },
+                    )
                 }
-                simBox.addView(
-                    iconRow(
-                        context,
-                        R.drawable.ic_sim,
-                        "SIM${sim.slotIndex + 1} · ${sim.phoneNumberMasked ?: "号码未识别"}",
-                        "${sim.carrierName ?: "运营商未知"} · ${simSourceLabel(sim.source)} · subId ${sim.subscriptionId ?: "未知"}",
-                    ),
-                )
-                simBox.addMatch(
-                    buttonRow(
-                        context,
-                        secondaryButton(context, "修改号码") { onSimEdit(device, sim) },
-                        dangerButton(context, "删除映射") { onSimDelete(device, sim) },
-                    ),
-                    topMarginDp = 4,
-                )
-                card.addMatch(simBox, topMarginDp = 4)
+                listCard.addView(compactDeviceRow(device))
             }
-
-            if (device.active) {
-                card.addMatch(
-                    actionButton(context, "生成配置二维码（5分钟有效）") { onEnrollmentQr(device) },
-                    topMarginDp = 12,
-                )
-                card.addMatch(
-                    buttonRow(
-                        context,
-                        secondaryButton(context, "轮换凭据") { onRotate(device) }.apply {
-                            contentDescription = "轮换凭据（旧凭据立即失效）"
-                        },
-                        dangerButton(context, "撤销设备") { onRevoke(device) }.apply {
-                            contentDescription = "撤销设备（可恢复）"
-                        },
-                    ),
-                    topMarginDp = 8,
-                )
-                card.addMatch(
-                    bodyText(context, "轮换后旧凭据立即失效；撤销后设备停用但可恢复。").apply { textSize = 12f },
-                    topMarginDp = 4,
-                )
-                addRemoteControl(context, card, device)
-            } else {
-                card.addMatch(
-                    buttonRow(
-                        context,
-                        actionButton(context, "恢复设备") { onRestore(device) }.apply {
-                            contentDescription = "恢复设备（生成新凭据）"
-                        },
-                        dangerButton(context, "永久删除") { onPurge(device) }.apply {
-                            contentDescription = "永久删除设备（不可恢复）"
-                        },
-                    ),
-                    topMarginDp = 10,
-                )
-                card.addMatch(
-                    noticeBox(context, "设备已撤销，恢复后方可下发远程指令。", BadgeTone.GRAY),
-                    topMarginDp = 10,
-                )
-            }
-            addCardTo(root, card)
+            addCardTo(root, listCard)
         }
 
         return pageScroll(context, root)
     }
 
+    /** Compact iOS-style row: status dot, bold name, blue type + version, right status & short time. */
+    private fun compactDeviceRow(device: AdminDevice): View {
+        val dotColor = when {
+            !device.active -> UiColors.DANGER
+            device.online -> "#16A34A"
+            else -> "#9CA3AF"
+        }
+        val statusColor = when {
+            !device.active -> UiColors.DANGER
+            device.online -> "#059669"
+            else -> UiColors.TEXT_MUTED
+        }
+        val statusLabel = when {
+            !device.active -> "已撤销"
+            device.online -> "在线"
+            else -> "离线"
+        }
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = context.dp(64)
+            setPadding(context.dp(16), context.dp(11), context.dp(14), context.dp(11))
+            background = rippleBackground(context, "#00000000", null, 12)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "设备 ${device.name}，点击查看详情"
+            setOnClickListener { onOpenDeviceDetail(device) }
+
+            addView(
+                View(context).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(uiColor(dotColor))
+                    }
+                },
+                LinearLayout.LayoutParams(context.dp(10), context.dp(10)).apply {
+                    marginEnd = context.dp(12)
+                },
+            )
+
+            val textColumn = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            val nameRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    TextView(context).apply {
+                        text = device.name
+                        textSize = 15.5f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(uiColor(UiColors.TEXT_PRIMARY))
+                        includeFontPadding = false
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                if (device.credentialReuseWarning || device.duplicateCollectionWarning) {
+                    addView(
+                        TextView(context).apply {
+                            text = "告警"
+                            textSize = 10.5f
+                            setTextColor(uiColor("#B45309"))
+                            setPadding(context.dp(6), context.dp(2), context.dp(6), context.dp(2))
+                            background = roundedBg(context, "#FFFBEB", "#FDE68A", 8)
+                        },
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginStart = context.dp(6)
+                        },
+                    )
+                }
+            }
+            textColumn.addView(nameRow)
+
+            val metaRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, context.dp(4), 0, 0)
+                addView(TextView(context).apply {
+                    text = clientTypeLabel(device.clientType)
+                    textSize = 12.5f
+                    setTextColor(uiColor(UiColors.PRIMARY))
+                    includeFontPadding = false
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                addView(TextView(context).apply {
+                    text = "v" + (device.clientVersion?.takeIf { it.isNotBlank() } ?: "未上报")
+                    textSize = 11.5f
+                    setTextColor(uiColor(UiColors.TEXT_MUTED))
+                    includeFontPadding = false
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = context.dp(8)
+                })
+            }
+            textColumn.addView(metaRow)
+            addView(textColumn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            val rightColumn = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.END
+            }
+            rightColumn.addView(TextView(context).apply {
+                text = statusLabel
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(uiColor(statusColor))
+                gravity = Gravity.END
+                includeFontPadding = false
+            })
+            rightColumn.addView(TextView(context).apply {
+                text = MessageTime.formatShort(device.lastSeenAt)
+                textSize = 11.5f
+                setTextColor(uiColor(UiColors.TEXT_MUTED))
+                gravity = Gravity.END
+                includeFontPadding = false
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(4)
+            })
+            addView(rightColumn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = context.dp(10)
+            })
+        }
+    }
+
+    /** Full device management body rendered inside the detail dialog when a compact row is tapped. */
+    fun buildDetailBody(device: AdminDevice, deviceSims: List<SimProfile>): LinearLayout {
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        card.addMatch(
+            iconRow(
+                context,
+                R.drawable.ic_devices,
+                "客户端版本 ${device.clientVersion ?: "未上报"}",
+                "类型：${clientTypeLabel(device.clientType)} · 状态：${if (device.active) "已启用" else "已停用"}",
+            ),
+            topMarginDp = 0,
+        )
+        card.addView(cardDivider(context))
+        card.addMatch(
+            iconRow(
+                context,
+                R.drawable.ic_info,
+                "最近在线：${MessageTime.format(device.lastSeenAt)}",
+                "实例 ${device.clientInstanceId ?: "未上报"}",
+                iconTintHex = UiColors.TEXT_MUTED,
+            ),
+            topMarginDp = 0,
+        )
+
+        val warnings = buildList {
+            if (device.credentialReuseWarning) add("凭据多实例")
+            if (device.duplicateCollectionWarning) add("重复采集")
+        }
+        if (warnings.isNotEmpty()) {
+            card.addMatch(
+                noticeBox(context, "告警：" + warnings.joinToString("、"), BadgeTone.AMBER),
+                topMarginDp = 6,
+            )
+        }
+
+        card.addMatch(sectionTitle(context, "SIM 卡与号码映射"), topMarginDp = 8)
+        if (deviceSims.isEmpty()) {
+            card.addMatch(bodyText(context, "暂未上报 SIM 信息（或正在读取）").apply { textSize = 12.5f }, topMarginDp = 2)
+        }
+        deviceSims.forEach { sim ->
+            val simBox = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(context.dp(10), context.dp(4), context.dp(10), context.dp(10))
+                background = roundedBg(context, "#F8FAFC", "#EEF2F7", 12)
+            }
+            simBox.addView(
+                iconRow(
+                    context,
+                    R.drawable.ic_sim,
+                    "SIM${sim.slotIndex + 1} · ${sim.phoneNumberMasked ?: "号码未识别"}",
+                    "${sim.carrierName ?: "运营商未知"} · ${simSourceLabel(sim.source)} · subId ${sim.subscriptionId ?: "未知"}",
+                ),
+            )
+            simBox.addMatch(
+                buttonRow(
+                    context,
+                    secondaryButton(context, "修改号码") { onSimEdit(device, sim) },
+                    dangerButton(context, "删除映射") { onSimDelete(device, sim) },
+                ),
+                topMarginDp = 4,
+            )
+            card.addMatch(simBox, topMarginDp = 4)
+        }
+
+        if (device.active) {
+            card.addMatch(
+                actionButton(context, "生成配置二维码（5分钟有效）") { onEnrollmentQr(device) },
+                topMarginDp = 12,
+            )
+            card.addMatch(
+                buttonRow(
+                    context,
+                    secondaryButton(context, "轮换凭据") { onRotate(device) }.apply {
+                        contentDescription = "轮换凭据（旧凭据立即失效）"
+                    },
+                    dangerButton(context, "撤销设备") { onRevoke(device) }.apply {
+                        contentDescription = "撤销设备（可恢复）"
+                    },
+                ),
+                topMarginDp = 8,
+            )
+            card.addMatch(
+                bodyText(context, "轮换后旧凭据立即失效；撤销后设备停用但可恢复。").apply { textSize = 12f },
+                topMarginDp = 4,
+            )
+            addRemoteControl(context, card, device)
+        } else {
+            card.addMatch(
+                buttonRow(
+                    context,
+                    actionButton(context, "恢复设备") { onRestore(device) }.apply {
+                        contentDescription = "恢复设备（生成新凭据）"
+                    },
+                    dangerButton(context, "永久删除") { onPurge(device) }.apply {
+                        contentDescription = "永久删除设备（不可恢复）"
+                    },
+                ),
+                topMarginDp = 10,
+            )
+            card.addMatch(
+                noticeBox(context, "设备已撤销，恢复后方可下发远程指令。", BadgeTone.GRAY),
+                topMarginDp = 10,
+            )
+        }
+        return card
+    }
     private fun buildStatCell(cell: StatCell): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL

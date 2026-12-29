@@ -39,7 +39,7 @@ struct LoginView: View {
                                         .padding(8)
                                 }
                             }
-                            Text("点右侧二维码图标可扫码填入平台地址").font(.system(size: 11)).foregroundColor(.secondary)
+                            Text("点右侧二维码扫「管理端登录码」可直接登录，扫设备码可填地址").font(.system(size: 11)).foregroundColor(.secondary)
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
@@ -81,6 +81,14 @@ struct LoginView: View {
                                 .padding(10)
                                 .background(Theme.softRed)
                                 .cornerRadius(10)
+                        } else if let notice = appState.notice {
+                            Text(notice)
+                                .font(.system(size: 13))
+                                .foregroundColor(Theme.blue)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(Theme.softBlue)
+                                .cornerRadius(10)
                         }
 
                         Divider().padding(.vertical, 6)
@@ -110,7 +118,7 @@ struct LoginView: View {
                     .cornerRadius(20)
                     .padding(.horizontal, 20)
 
-                    Text("苹果自签名版 v1.0.0 · 与安卓管理端同源接口")
+                    Text("苹果自签名版 v1.0.1 · 与安卓管理端同源接口")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                         .padding(.bottom, 24)
@@ -127,13 +135,32 @@ struct LoginView: View {
 
     private func applyScanned(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let data = trimmed.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let u = obj["url"] as? String, !u.isEmpty {
-            appState.serverURL = u
-            appState.notice = "已识别二维码中的平台地址"
-        } else if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+        appState.errorBanner = nil
+        if let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let type = obj["type"] as? String ?? ""
+            let urlStr = (obj["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if type == "sms-relay-manager-login", let ticket = obj["ticket"] as? String, !ticket.isEmpty {
+                if !urlStr.isEmpty { appState.serverURL = urlStr }
+                Task { await appState.loginWithManagerTicket(ticket: ticket) }
+                return
+            }
+            if !urlStr.isEmpty {
+                appState.serverURL = urlStr
+                if type == "sms-relay-enroll" {
+                    appState.notice = "这是采集设备配置二维码，已填入平台地址。请手动输入管理员账号密码登录，或到网页后台右上角点「管理端登录码」扫码一键登录。"
+                } else {
+                    appState.notice = "已填入二维码中的平台地址，请输入管理员账号密码登录。"
+                }
+                return
+            }
+        }
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
             appState.serverURL = trimmed
+            appState.notice = "已填入平台地址，请输入管理员账号密码登录"
         } else {
             appState.serverURL = trimmed
+            appState.notice = nil
         }
     }
 }

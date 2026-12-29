@@ -56,7 +56,7 @@ struct PlatformView: View {
                 }
 
                 Section {
-                    Text("Relay Hub 管理端 iOS 版 1.0.0\n使用 Apple ID 自签名有效期通常为 7 天，到期前用 Sideloadly 重新签名覆盖即可。")
+                    Text("Relay Hub 管理端 iOS 版 1.0.1\n使用 Apple ID 自签名有效期通常为 7 天，到期前用 Sideloadly 重新签名覆盖即可。")
                         .font(.system(size: 11)).foregroundColor(.secondary)
                 }
             }

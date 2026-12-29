@@ -350,9 +350,12 @@ private fun toneColors(tone: BadgeTone): Triple<String, String, String> = when (
     BadgeTone.GRAY -> Triple("#F3F4F6", "#6B7280", "#E5E7EB")
 }
 
-internal fun statusPill(context: Context, textValue: String, tone: BadgeTone = BadgeTone.BLUE): TextView {
+internal fun statusPill(context: Context, textValue: String, tone: BadgeTone = BadgeTone.BLUE): TextView =
+    TextView(context).also { updateStatusPillStyle(it, textValue, tone) }
+
+internal fun updateStatusPillStyle(view: TextView, textValue: String, tone: BadgeTone) {
     val (fillHex, textHex, strokeHex) = toneColors(tone)
-    return TextView(context).apply {
+    with(view) {
         text = textValue
         textSize = 11.5f
         setTypeface(null, Typeface.BOLD)

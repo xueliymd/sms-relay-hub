@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  QrCode,
   Ban,
   BookOpen,
   Copy,
@@ -105,6 +106,13 @@ type CredentialResponse = {
 type EnrollmentQrResponse = {
   device: Pick<Device, "id" | "name" | "client_type" | "auth_kind">;
   qr_text: string;
+  expires_at: string;
+  ttl_seconds: number;
+};
+
+type ManagerLoginQrResponse = {
+  qr_text: string;
+  url: string;
   expires_at: string;
   ttl_seconds: number;
 };
@@ -263,6 +271,7 @@ export default function App() {
   const [oneTimeSecretLabel, setOneTimeSecretLabel] = useState("设备鉴权密钥（仅显示一次）");
   const [oneTimeSecretClient, setOneTimeSecretClient] = useState<Device["client_type"] | null>(null);
   const [enrollmentQr, setEnrollmentQr] = useState<(EnrollmentQrResponse & { dataUrl: string }) | null>(null);
+  const [managerLoginQr, setManagerLoginQr] = useState<(ManagerLoginQrResponse & { dataUrl: string }) | null>(null);
   const [apiClientToken, setApiClientToken] = useState<string | null>(null);
   const [purgeTarget, setPurgeTarget] = useState<Device | null>(null);
   const [purgeConfirmation, setPurgeConfirmation] = useState("");
@@ -606,6 +615,30 @@ export default function App() {
       setBusy(false);
     }
   }
+
+  async function generateManagerLoginQr() {
+    setBusy(true);
+    try {
+      const response = await adminRequest<ManagerLoginQrResponse>(
+        "/api/v1/admin/manager-login-qr",
+        adminToken,
+        { method: "POST" },
+      );
+      const svg = await QRCode.toString(response.qr_text, {
+        type: "svg",
+        margin: 2,
+        width: 280,
+        errorCorrectionLevel: "M",
+      });
+      setManagerLoginQr({ ...response, dataUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}` });
+      setNotice("已生成管理端登录码，5 分钟内有效，扫码可直接登录");
+    } catch (error) {
+      setNotice(`生成管理端登录码失败：${error instanceof Error ? error.message : "unknown_error"}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
 
   async function revokeDevice(device: Device) {
     if (!window.confirm(`撤销设备“${device.name}”？`)) return;
@@ -1007,6 +1040,8 @@ export default function App() {
     setOneTimeSecret(null);
     setApiClientToken(null);
     setAdminPassword("");
+    setEnrollmentQr(null);
+    setManagerLoginQr(null);
     setShowAccountSettings(false);
     setNotice("已断开");
   }
@@ -1031,6 +1066,9 @@ export default function App() {
         </div>
         {connected && (
           <div className="topbar-actions">
+            <button className="secondary-button topbar-login-qr-button" onClick={() => void generateManagerLoginQr()} disabled={busy} title="生成 iOS / 手机管理端扫码登录二维码" aria-label="管理端登录码">
+              <QrCode size={16} /> 管理端登录码
+            </button>
             <button className="icon-button" onClick={() => setShowAccountSettings(true)} disabled={busy} title="账号设置" aria-label="账号设置">
               <Settings size={18} />
             </button>
@@ -1508,6 +1546,41 @@ export default function App() {
             <div className="modal-actions">
               <button className="secondary-button" onClick={() => void navigator.clipboard?.writeText(enrollmentQr.qr_text)}><Copy size={17} /> 复制扫码内容</button>
               <button className="primary-button" onClick={() => setEnrollmentQr(null)}>完成</button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {managerLoginQr && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => setManagerLoginQr(null)}>
+          <section className="modal enrollment-qr-modal" role="dialog" aria-modal="true" aria-labelledby="manager-login-qr-title" onMouseDown={(event) => event.stopPropagation()}>
+            <div className="section-heading compact">
+              <h2 id="manager-login-qr-title">管理端登录码</h2>
+              <button className="icon-button" onClick={() => setManagerLoginQr(null)} title="关闭" aria-label="关闭管理端登录码窗口"><X size={18} /></button>
+            </div>
+            <p className="credential-help">
+              用 iOS 管理端 App 登录页「平台地址」右侧的二维码图标扫描此码，会自动填入平台地址并直接登录，无需输入账号密码。
+            </p>
+            <img className="enrollment-qr-image" src={managerLoginQr.dataUrl} alt="管理端登录二维码" />
+            <p className="enrollment-qr-expiry">
+              二维码仅有效 {Math.round(managerLoginQr.ttl_seconds / 60)} 分钟，且只能成功兑换一次；不包含管理员密码或长期密钥。扫码登录后手机端会话有效期为 30 天。
+            </p>
+            <p className="enrollment-qr-expiry">
+              本次填入的平台地址：<strong>{managerLoginQr.url}</strong>
+            </p>
+            {/localhost|127\.0\.0\.1/.test(managerLoginQr.url) && (
+              <p className="credential-help" style={{ color: "#b91c1c" }}>
+                注意：当前地址含 localhost / 127.0.0.1，手机扫码后无法访问本机回环地址！请改用公网域名或局域网 IP 打开后台后再生成。
+              </p>
+            )}
+            <details>
+              <summary>查看扫码内容（排查网络时使用）</summary>
+              <code className="enrollment-qr-text">{managerLoginQr.qr_text}</code>
+            </details>
+            <div className="modal-actions">
+              <button className="secondary-button" onClick={() => void navigator.clipboard?.writeText(managerLoginQr.qr_text)}><Copy size={17} /> 复制内容</button>
+              <button className="secondary-button" onClick={() => void generateManagerLoginQr()} disabled={busy}><RefreshCw size={16} /> 重新生成</button>
+              <button className="primary-button" onClick={() => setManagerLoginQr(null)}>完成</button>
             </div>
           </section>
         </div>

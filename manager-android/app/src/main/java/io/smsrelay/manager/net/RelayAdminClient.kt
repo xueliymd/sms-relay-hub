@@ -10,6 +10,8 @@ import io.smsrelay.manager.model.RuntimeInfo
 import io.smsrelay.manager.model.SimProfile
 import io.smsrelay.manager.model.VoiceAsrSummary
 import io.smsrelay.manager.state.MessageCursor
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -19,6 +21,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 sealed class AdminClientException(message: String) : RuntimeException(message) {
     class Unauthorized(val url: String) : AdminClientException("administrator authentication failed: $url")
@@ -479,6 +482,21 @@ class RelayAdminClient(
         val DEVICE_COMMAND_TYPES = setOf("query_battery", "query_recent_sms", "trigger_upload")
     }
 }
+
+/** Tuned shared OkHttpClient for the manager: fast fail on dead networks, higher per-host concurrency, WS keepalive. */
+internal fun defaultManagerHttpClient(): OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(4, TimeUnit.SECONDS)
+    .readTimeout(10, TimeUnit.SECONDS)
+    .writeTimeout(10, TimeUnit.SECONDS)
+    .callTimeout(12, TimeUnit.SECONDS)
+    .retryOnConnectionFailure(true)
+    .pingInterval(20, TimeUnit.SECONDS)
+    .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+    .dispatcher(Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 16
+    })
+    .build()
 
 data class CreatedDevice(val deviceId: String, val credential: String)
 

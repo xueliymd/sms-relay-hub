@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.core.admin_auth import (
+    MOBILE_SESSION_TTL_SECONDS,
     hash_password,
     issue_admin_session,
     parse_admin_session,
@@ -301,6 +302,18 @@ class RelayStore:
 
     def issue_admin_session(self, account_id: str, username: str, session_version: int) -> tuple[str, int]:
         return issue_admin_session(account_id, username, session_version)
+
+    def issue_mobile_admin_session(
+        self, account_id: str, username: str, session_version: int
+    ) -> tuple[str, int]:
+        return issue_admin_session(
+            account_id, username, session_version, ttl_seconds=MOBILE_SESSION_TTL_SECONDS
+        )
+
+    def primary_admin_identity(self) -> tuple[str, str, int] | None:
+        with self.session_factory() as session:
+            account = session.scalar(select(AdminAccountModel).limit(1))
+            return (account.id, account.username, account.session_version) if account else None
 
     def validate_admin_credential(self, token: str | None) -> bool:
         if token is None:
