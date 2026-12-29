@@ -113,8 +113,9 @@
 				TargetAttributes = {
 					FE735DFC26176F75A83E096E = {
 						CreatedOnToolsVersion = 15.4;
-					}};
-				}};
+					};
+				};
+			};
 			buildConfigurationList = 0BC2D7507D2C2AB1679F01B2 /* Build configuration list for PBXProject "RelayHubManager" */;
 			compatibilityVersion = "Xcode 14.0";
 			developmentRegion = en;

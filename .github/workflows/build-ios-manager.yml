@@ -11,7 +11,7 @@ on:
       runner:
         description: 'Runner label'
         required: false
-        default: 'macos-15-intel'
+        default: 'macos-15'
         type: choice
         options:
           - macos-15-intel
@@ -23,7 +23,7 @@ permissions:
 jobs:
   build:
     name: Build unsigned iOS IPA on macOS
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,10 +33,10 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Lint project and plist
+      - name: Lint plist and validate Xcode project
         run: |
           plutil -lint manager-ios/Info.plist
-          plutil -lint manager-ios/RelayHubManager.xcodeproj/project.pbxproj
+          xcodebuild -project manager-ios/RelayHubManager.xcodeproj -scheme RelayHubManager -list
 
       - name: Build unsigned Release app
         run: |

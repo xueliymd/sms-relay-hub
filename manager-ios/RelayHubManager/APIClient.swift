@@ -34,7 +34,7 @@ final class AppState: ObservableObject {
     @Published var filterDeviceId: String? = nil
 
     init() {
-        let savedURL = UserDefaults.standard.string(forKey: "serverURL") ?? "https://sms.426813.xyz"
+        let savedURL = UserDefaults.standard.string(forKey: "serverURL") ?? ""
         self.serverURL = savedURL
         let savedToken = UserDefaults.standard.string(forKey: "adminToken") ?? ""
         self.token = savedToken
@@ -59,6 +59,10 @@ final class AppState: ObservableObject {
     }
 
     private func makeURL(path: String, query: [URLQueryItem] = []) throws -> URL {
+        let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            throw APIError(statusCode: 0, code: "empty_url", detail: "请先填写或扫码填入平台地址")
+        }
         guard let url = URL(string: normalizedBase + path) else {
             throw APIError(statusCode: 0, code: "invalid_url", detail: "平台地址格式不正确，请检查输入")
         }
