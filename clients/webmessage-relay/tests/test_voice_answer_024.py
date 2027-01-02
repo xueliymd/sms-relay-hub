@@ -43,3 +43,22 @@ def test_webmessage_sync_mirrors_policy_with_mobile_readable_permissions() -> No
     assert "chmod(path.fileSystemRepresentation, 0644)" in SYNC
     assert 'meta[@"phone_number"]' in SYNC
     assert '"sim_slot": @0' in SYNC
+
+
+def test_webmessage_bridge_directory_is_chowned_to_mobile_501() -> None:
+    assert 'getpwnam("mobile")' in SYNC
+    assert "chown(dir.fileSystemRepresentation, mobileUid, mobileGid)" in SYNC
+    assert "repairBridgePermissions" in SYNC
+
+
+def test_own_bridge_recordings_upload_even_after_window_closed_or_disabled() -> None:
+    own_return = SYNC.index('if (isOwnBridgeDir && [name hasPrefix:@"voice_"]) return YES;')
+    disabled_check = SYNC.index('if (![policy[@"enabled"] boolValue]) return NO;', own_return - 500)
+    assert own_return < disabled_check
+
+
+def test_postinst_chowns_bridge_before_restarting_incallservice() -> None:
+    postinst = (ROOT / "layout/DEBIAN/postinst").read_text(encoding="utf-8")
+    chown_pos = postinst.index('chown mobile:mobile "$phone_dir" "$bridge"')
+    killall_pos = postinst.index('killall -TERM InCallService')
+    assert chown_pos < killall_pos

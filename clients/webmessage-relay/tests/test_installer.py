@@ -76,8 +76,9 @@ exec "$BASH" --noprofile --norc "$INSTALLER" configure
     else:
         assert config_path.read_bytes() == original
     report = (documents / "sms-relay-webmessage-status.txt").read_text(encoding="utf-8")
-    assert "companion_version=0.2.4" in report
+    assert "companion_version=0.2.5" in report
     assert "default_retry_window_seconds=90" in report
+    assert "bridge_ownership=" in report
     assert "retry_configuration_key=RetryWindowSeconds" in report
     assert "BaseURL" not in report and "Token" not in report
     log = calls.read_text(encoding="utf-8")

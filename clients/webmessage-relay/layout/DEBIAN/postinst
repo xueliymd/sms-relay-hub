@@ -45,6 +45,46 @@ if [ "$reload_result" = reload_failed ]; then
     printf '%s\n' 'SMS Relay: please reload WebMessage to activate the update; no reboot is needed.' >&2
 fi
 
+# Repair the sandbox bridge directory ownership.
+# The bridge lives inside InCallService's container (`Library/Phone/SMSRelay`).
+# InCallService runs as `mobile` (501:501), while this script and WebMessage run
+# as `root`. If root creates the directory 0755 without chown, InCallService can
+# read policy.plist (so it auto-answers and hangs up) but cannot write voice_*.wav
+# or voiceanswer.log. Ensure mobile owns the bridge directories before relaunching
+# InCallService, so the very next launch can write immediately.
+bridge_status=not_found
+containers_root="/var/mobile/Containers/Data/Application"
+if [ -d "$containers_root" ]; then
+    for container in "$containers_root"/*; do
+        [ -d "$container" ] || continue
+        meta="$container/.com.apple.mobile_container_manager.metadata.plist"
+        [ -f "$meta" ] || continue
+        # Only touch com.apple.InCallService's container.
+        if ! grep -aq "com.apple.InCallService" "$meta" 2>/dev/null; then
+            continue
+        fi
+        phone_dir="$container/Library/Phone"
+        bridge="$phone_dir/SMSRelay"
+        mkdir -p "$bridge" 2>/dev/null || true
+        if [ -d "$bridge" ]; then
+            chown mobile:mobile "$phone_dir" "$bridge" 2>/dev/null || true
+            chmod 0755 "$phone_dir" "$bridge" 2>/dev/null || true
+            for f in "$bridge/voiceanswer.log" "$bridge"/voice_*.wav; do
+                [ -f "$f" ] || continue
+                chown mobile:mobile "$f" 2>/dev/null || true
+                chmod 0644 "$f" 2>/dev/null || true
+            done
+            if [ -f "$bridge/policy.plist" ]; then
+                chown root:mobile "$bridge/policy.plist" 2>/dev/null || true
+                chmod 0644 "$bridge/policy.plist" 2>/dev/null || true
+            fi
+            bridge_status="chowned_mobile:$(stat -c %u:%g "$bridge" 2>/dev/null || echo unknown)"
+        else
+            bridge_status=mkdir_failed
+        fi
+    done
+fi
+
 # Refresh the phone call UI process so the updated voice-answer hook is injected on the next call.
 # This does not respring SpringBoard and does not reboot the device.
 incall_refresh=skipped
@@ -52,7 +92,12 @@ if command -v killall >/dev/null 2>&1; then
     if killall -TERM InCallService >/dev/null 2>&1; then
         incall_refresh=term_sent
     else
-        incall_refresh=not_running
+        # Try -9 only if SIGTERM left a suspended process behind.
+        if killall -9 InCallService >/dev/null 2>&1; then
+            incall_refresh=kill9_sent
+        else
+            incall_refresh=not_running
+        fi
     fi
 fi
 
@@ -62,8 +107,9 @@ write_report() {
     pending=$(mktemp /var/mobile/Documents/sms-relay-webmessage-status.XXXXXX) || return 0
     {
         printf '%s\n' 'SMS Relay installation report: no credentials or message contents'
-        printf '%s\n' 'companion_version=0.2.4' 'existing_connection_preserved=yes'
+        printf '%s\n' 'companion_version=0.2.5' 'existing_connection_preserved=yes'
         printf 'incall_service_refresh=%s\n' "$incall_refresh"
+        printf 'bridge_ownership=%s\n' "$bridge_status"
         printf '%s\n' 'default_retry_window_seconds=90' 'retry_configuration_key=RetryWindowSeconds'
         printf 'daemon_reload=%s\n' "$reload_result"
         stat -f 'relay_config_uid=%u gid=%g mode=%OLp' "$configuration" 2>/dev/null || true

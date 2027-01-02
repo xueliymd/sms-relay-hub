@@ -2176,10 +2176,10 @@ function IosWebMessageTutorial() {
   return (
     <div className="tutorial-content">
       <p className="tutorial-lead">适用于 iPhone 6 / iOS 12 / Chimera rootful 越狱。官方 WebMessage 提供新短信事件，本伴生插件通过 HTTPS 主动上报，不需要电脑常开、同一 Wi-Fi、隧道或 WebSocket 客户端。</p>
-      <div className="tutorial-warning"><strong>预编译 deb，非源码包。</strong>0.1.x 已在 iPhone 6 / iOS 12.5.8 / Chimera 核对安装、配置及收到新短信；0.2.4 修复 iOS 12 沙箱拦截导致的自动接听/录音失效（改为容器内 Library/Phone 读写），多触发点覆盖控制器复用场景，原生 answerCall: 接听、disconnectCall:withReason: 30 秒挂断，并继承 SIM 号码上报与重传去重。不要把 rootful 包安装到 rootless / RootHide。</div>
+      <div className="tutorial-warning"><strong>预编译 deb，非源码包。</strong>0.1.x 已在 iPhone 6 / iOS 12.5.8 / Chimera 核对安装、配置及收到新短信；0.2.4 起改为在沙箱内 Library/Phone 读写；0.2.5 修复桥接目录属主为 root 导致“能自动接听挂断、但 mobile 写不进录音”的问题（安装及运行全程自动 chown 为 mobile:mobile），并支持窗口关闭后继续上传已录文件；多触发点覆盖控制器复用场景，原生 answerCall: 接听、disconnectCall:withReason: 30 秒挂断，并继承 SIM 号码上报与重传去重。不要把 rootful 包安装到 rootless / RootHide。</div>
       <div className="tutorial-download-panel">
         <div>
-          <span className="tutorial-badge">iOS 12 · rootful · 0.2.4 · 短信 SIM 归属 + 语音验证码</span>
+          <span className="tutorial-badge">iOS 12 · rootful · 0.2.5 · 短信 SIM 归属 + 语音验证码</span>
           <h3>SMS Relay for WebMessage</h3>
           <p>仅含伴生插件和说明；官方 WebMessage 及越狱依赖由 Sileo 安装。首次安装默认关闭，不读取历史短信。</p>
           <a className="tutorial-download" href={WEBMESSAGE_DEB_PATH} download>下载 WebMessage 伴生插件 .deb</a>
@@ -2191,7 +2191,7 @@ function IosWebMessageTutorial() {
         </div>
       </div>
       <p className="tutorial-note">扫码手机必须能访问当前后台地址；localhost / 127.0.0.1 是电脑本机地址，不能给手机扫码使用。二维码用于下载，不会自动配置。</p>
-      <p className="tutorial-result">从 0.1.x / 0.2.0–0.2.3 升级请直接安装 0.2.4 deb，保留现有配置、Token 和手机号，不卸载官方 WebMessage。使用语音验证码需服务器为 1.2.5 及以上版本且本地识别模型就绪；升级服务器不会自动升级手机插件。</p>
+      <p className="tutorial-result">从 0.1.x / 0.2.0–0.2.4 升级请直接安装 0.2.5 deb，保留现有配置、Token 和手机号，不卸载官方 WebMessage。使用语音验证码需服务器为 1.2.5 及以上版本且本地识别模型就绪；升级服务器不会自动升级手机插件。</p>
       <section className="tutorial-section" aria-labelledby="webmessage-files-title">
         <h3 id="webmessage-files-title">先分清两个文件：安装包与配置</h3>
         <div className="tutorial-file-grid">
@@ -2222,7 +2222,7 @@ function IosWebMessageTutorial() {
       <section className="tutorial-section">
         <h3>2. 安装伴生插件</h3>
         <p>手机用 Filza 打开上方 deb 并安装，或通过 OpenSSH 上传后执行：</p>
-        <pre className="tutorial-code"><code>dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.4_iphoneos-arm.deb</code></pre>
+        <pre className="tutorial-code"><code>dpkg -i /var/mobile/Documents/com.smsrelay.webmessage_0.2.5_iphoneos-arm.deb</code></pre>
         <p className="tutorial-note">deb 是越狱安装包，不是 ipa，不用爱思助手安装。没有 App 图标正常，也不需要启动 SMServer12 或 smsrelay3。</p>
       </section>
       <section className="tutorial-section">
@@ -2273,7 +2273,7 @@ function IosWebMessageTutorial() {
         </ul>
         <h4>自己修改重试时间（无需重装）</h4>
         <ol>
-          <li>先确认伴生插件版本为 0.1.1 及以上（当前推荐 0.2.4）。旧 0.1.0 / 0.1.0-1 的 180 秒写在程序内，只改配置无效。</li>
+          <li>先确认伴生插件版本为 0.1.1 及以上（当前推荐 0.2.5）。旧 0.1.0 / 0.1.0-1 的 180 秒写在程序内，只改配置无效。</li>
           <li>Filza 打开自己的 <code>com.smsrelay.webmessage.plist</code>，在原字典中添加或修改 <code>RetryWindowSeconds</code>，类型选整数，不要选择文本、布尔或浮点。</li>
           <li>允许整数 1–180：90 秒填 90，1 分钟填 60，3 分钟填 180。缺失、非法值或超出范围回退 90 秒；0 不代表无限重试。</li>
           <li>只改这个键，保留地址和 Token，保存后保持 root:wheel / 0600。新值从下条新短信起生效，已经排队的短信不续期，过期不复活。</li>
@@ -2286,7 +2286,7 @@ function IosWebMessageTutorial() {
         <ol>
           <li><strong>更新服务器：</strong>语音验证码依赖平台 1.2.5 及以上版本的语音识别服务。更新后在后台「语音识别」页确认本地识别模型已就绪（未就绪时可在服务器运行 155MB INT8 流式下载脚本，见更新说明），或配置云端 ASR 兜底。</li>
           <li><strong>开启接听策略：</strong>在「语音识别」页开启接听窗口（或配置 always / hybrid 与主叫号段），设置接听延迟和自动挂断秒数（默认 30 秒）。手机每 15 秒同步一次策略，<strong>改完请等 15–20 秒再拨打测试电话</strong>。</li>
-          <li><strong>装完刷新：</strong>0.2.4 的 deb 内含通话接听 dylib（<code>SMSRelayVoiceAnswer</code>），没有桌面图标是正常的。Filza 安装后脚本会自动重载 WebMessage 并请求 InCallService 重新加载；为稳妥起见可在 Sileo 或 Filza 点一次「注销（respring）」。<strong>Chimera 不要点“重启整机”，注销不会掉越狱，整机重启会掉越狱。</strong></li>
+          <li><strong>装完刷新：</strong>0.2.5 的 deb 内含通话接听 dylib（<code>SMSRelayVoiceAnswer</code>），没有桌面图标是正常的。Filza 安装后脚本会自动重载 WebMessage 并请求 InCallService 重新加载；为稳妥起见可在 Sileo 或 Filza 点一次「注销（respring）」。<strong>Chimera 不要点“重启整机”，注销不会掉越狱，整机重启会掉越狱。</strong></li>
           <li><strong>通话与上传：</strong>匹配策略的来电会自动接听、切免提录音并在设定时间自动挂断；录音在挂断保存后由伴生插件每 15 秒扫描上传（失败在 10 分钟有效期内重试，服务端按内容哈希去重，不会重复生成记录）。</li>
           <li><strong>结果在哪里看：</strong>识别出的文字和验证码可在① 后台「语音识别 → 最近语音来电识别记录」查看；② 进入「取码」池（<strong>默认 10 分钟有效，WS 投递成功或领取一次立即消耗</strong>，规则与短信验证码一致）；③ 安卓管理端底部「语音」页同步查看。</li>
           <li><strong>录音效果边界：</strong>iOS 12 采用免提外放 + 本机麦克风录制（不 Hook mediaserverd 底层守护进程，避免半越狱白苹果风险）。对方播报清晰度受免提音量和环境噪声影响，请先打一通真实电话在「语音识别」记录里核对识别出的文字和验证码。</li>

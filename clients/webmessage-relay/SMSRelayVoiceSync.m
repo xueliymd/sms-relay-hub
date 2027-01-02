@@ -5,7 +5,9 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <fcntl.h>
 #import <os/log.h>
+#import <pwd.h>
 #import <stdio.h>
+#import <sys/file.h>
 #import <sys/stat.h>
 #import <unistd.h>
 
@@ -157,6 +159,53 @@ static NSString *SMSRelayInferCaller(NSString *filename) {
     return @"未知来电";
 }
 
+static uint16_t SMSRelayReadLE16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t SMSRelayReadLE32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static double SMSRelayWAVDurationSeconds(NSData *data) {
+    if (data.length < 44) return 0;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    if (memcmp(bytes, "RIFF", 4) != 0 || memcmp(bytes + 8, "WAVE", 4) != 0) return 0;
+    NSUInteger offset = 12;
+    double sampleRate = 0;
+    double channels = 1;
+    double bitsPerSample = 16;
+    while (offset + 8 <= data.length) {
+        uint32_t chunkSize = SMSRelayReadLE32(bytes + offset + 4);
+        NSUInteger dataStart = offset + 8;
+        if (memcmp(bytes + offset, "fmt ", 4) == 0 && chunkSize >= 16 && dataStart + 16 <= data.length) {
+            channels = (double)SMSRelayReadLE16(bytes + dataStart + 2);
+            sampleRate = (double)SMSRelayReadLE32(bytes + dataStart + 4);
+            bitsPerSample = (double)SMSRelayReadLE16(bytes + dataStart + 14);
+        } else if (memcmp(bytes + offset, "data", 4) == 0) {
+            NSUInteger bytesAvail = data.length - dataStart;
+            NSUInteger pcmBytes = chunkSize > 0 && chunkSize <= bytesAvail ? (NSUInteger)chunkSize : bytesAvail;
+            double blockAlign = channels * (bitsPerSample / 8.0);
+            if (sampleRate <= 0 || blockAlign <= 0) return 0;
+            return (double)pcmBytes / (sampleRate * blockAlign);
+        }
+        offset = dataStart + (NSUInteger)chunkSize + (chunkSize & 1u);
+    }
+    return 0;
+}
+
+static void SMSRelayAppendBridgeStatus(NSString *bridge, NSString *line) {
+    NSString *path = [bridge stringByAppendingPathComponent:@"voice_sync_status.log"];
+    NSString *text = [NSString stringWithFormat:@"%lld %@\n", (long long)[[NSDate date] timeIntervalSince1970], line ?: @""];
+    NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (bytes.length == 0) return;
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    (void)write(fd, bytes.bytes, bytes.length);
+    (void)fchmod(fd, 0644);
+    close(fd);
+}
+
 static BOOL SMSRelayVoiceSyncCallerAllowed(NSDictionary *policy, NSString *caller) {
     NSString *cleaned = [caller stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (cleaned.length == 0 || [cleaned isEqualToString:@"未知来电"]) {
@@ -179,13 +228,16 @@ static BOOL SMSRelayVoiceSyncCallerAllowed(NSDictionary *policy, NSString *calle
 
 static BOOL SMSRelayVoiceShouldSyncFile(BOOL isOwnBridgeDir, NSString *name, NSTimeInterval mtime, NSDictionary *policy, NSTimeInterval now) {
     NSTimeInterval age = now - mtime;
-    // Wait at least 2s after last write so AVAudioRecorder's WAV header is finalized.
-    if (age < 2.0 || age > 600.0) return NO;
+    // Wait at least 2.5s after last write so AVAudioRecorder's WAV header is finalized.
+    if (age < 2.5 || age > 1800.0) return NO;
+    // Our own recorder only ever creates voice_*.wav after policy already allowed
+    // answering. Those files MUST still be uploaded if the window closes or
+    // policy is disabled in the meantime (upload takes longer than a 30s window).
+    if (isOwnBridgeDir && [name hasPrefix:@"voice_"]) return YES;
+    if (![policy isKindOfClass:[NSDictionary class]]) return NO;
     if (![policy[@"enabled"] boolValue]) return NO;
     NSString *mode = [policy[@"mode"] isKindOfClass:[NSString class]] ? policy[@"mode"] : @"window";
     if ([mode isEqualToString:@"off"]) return NO;
-
-    if (isOwnBridgeDir && [name hasPrefix:@"voice_"]) return YES;
 
     long long expiresEpoch = [policy[@"window_expires_epoch"] longLongValue];
     BOOL inWindowAtMtime = (expiresEpoch > 0 && mtime < (NSTimeInterval)expiresEpoch &&
@@ -277,9 +329,29 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
     NSString *bridge = SMSRelayVoiceBridgeDir();
     if (bridge == nil) return;
     NSFileManager *fm = [NSFileManager defaultManager];
+    // The bridge directory lives inside InCallService's sandbox container and is
+    // shared by two different users:
+    //   - WebMessage (this process, root): writes policy.plist, reads WAVs/logs
+    //   - InCallService (mobile, uid/gid 501): reads policy.plist, writes voice_*.wav
+    //     and voiceanswer.log
+    // If the directory stays root:mobile 0755, InCallService can read policy.plist
+    // (auto-answer and auto-hangup appear to work) but cannot write recordings or
+    // logs. Always keep bridge directories owned by mobile:mobile 0755.
+    NSString *phoneDir = [bridge stringByDeletingLastPathComponent];
+    NSString *containerHome = [phoneDir stringByDeletingLastPathComponent];
+    struct passwd *mobilePw = getpwnam("mobile");
+    uid_t mobileUid = (mobilePw != NULL) ? mobilePw->pw_uid : 501;
+    gid_t mobileGid = (mobilePw != NULL) ? mobilePw->pw_gid : 501;
     [fm createDirectoryAtPath:bridge withIntermediateDirectories:YES
                    attributes:@{NSFilePosixPermissions: @(0755)} error:nil];
-    chmod(bridge.fileSystemRepresentation, 0755);
+    for (NSString *dir in @[containerHome, phoneDir, bridge]) {
+        struct stat dst;
+        if (stat(dir.fileSystemRepresentation, &dst) != 0 || !S_ISDIR(dst.st_mode)) continue;
+        if (dst.st_uid != mobileUid || dst.st_gid != mobileGid) {
+            chown(dir.fileSystemRepresentation, mobileUid, mobileGid);
+        }
+        chmod(dir.fileSystemRepresentation, 0755);
+    }
     NSString *target = [bridge stringByAppendingPathComponent:@"policy.plist"];
     SMSRelayWritePlist0644(safe, target);
 
@@ -307,7 +379,10 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
 @property(nonatomic, strong) NSURLSession *session;
 @property(nonatomic, strong) dispatch_source_t timer;
 @property(nonatomic, strong) NSMutableSet<NSString *> *uploadedKeys;
+@property(nonatomic, strong) NSMutableSet<NSString *> *inFlightUploadKeys;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *uploadAttemptTimes;
 @property(nonatomic, assign) BOOL started;
+@property(nonatomic, assign) BOOL tickInFlight;
 @end
 
 @implementation SMSRelayVoiceSync
@@ -326,6 +401,8 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
     if (self) {
         _workQueue = dispatch_queue_create("com.smsrelay.webmessage.voice", DISPATCH_QUEUE_SERIAL);
         _uploadedKeys = [NSMutableSet set];
+        _inFlightUploadKeys = [NSMutableSet set];
+        _uploadAttemptTimes = [NSMutableDictionary dictionary];
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.URLCache = nil;
         cfg.HTTPCookieStorage = nil;
@@ -354,19 +431,67 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
         });
         self.timer = t;
         dispatch_resume(t);
-        os_log_info(SMSRelayVoiceLog(), "voice_sync_started_v024");
+        os_log_info(SMSRelayVoiceLog(), "voice_sync_started_v025");
+        // Immediately repair bridge directory ownership without touching any
+        // existing policy.plist (the first policy fetch runs 1s after start).
+        [self repairBridgePermissions];
     });
+}
+
+// Restore the bridge permissions immediately at startup WITHOUT overwriting an
+// already valid policy.plist (the tick pulls fresh policy within ~1s anyway).
+- (void)repairBridgePermissions {
+    NSString *bridge = SMSRelayVoiceBridgeDir();
+    if (bridge == nil) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *phoneDir = [bridge stringByDeletingLastPathComponent];
+    NSString *containerHome = [phoneDir stringByDeletingLastPathComponent];
+    [fm createDirectoryAtPath:bridge withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @(0755)} error:nil];
+    struct passwd *mobilePw = getpwnam("mobile");
+    uid_t mobileUid = (mobilePw != NULL) ? mobilePw->pw_uid : 501;
+    gid_t mobileGid = (mobilePw != NULL) ? mobilePw->pw_gid : 501;
+    for (NSString *dir in @[containerHome, phoneDir, bridge]) {
+        struct stat dst;
+        if (stat(dir.fileSystemRepresentation, &dst) != 0 || !S_ISDIR(dst.st_mode)) continue;
+        if (dst.st_uid != mobileUid || dst.st_gid != mobileGid) {
+            chown(dir.fileSystemRepresentation, mobileUid, mobileGid);
+        }
+        chmod(dir.fileSystemRepresentation, 0755);
+    }
+    NSString *policyPath = [bridge stringByAppendingPathComponent:@"policy.plist"];
+    if (access(policyPath.fileSystemRepresentation, R_OK) == 0) {
+        chmod(policyPath.fileSystemRepresentation, 0644);
+    }
+    // Also fix ownership of any pre-existing recorder outputs/logs in the bridge
+    // so mobile (InCallService) can append/overwrite them.
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:bridge error:nil];
+    for (NSString *name in entries) {
+        BOOL ownedByUs = [name isEqualToString:@"voiceanswer.log"] ||
+                         ([name hasPrefix:@"voice_"] && [name.pathExtension.lowercaseString isEqualToString:@"wav"]);
+        if (!ownedByUs) continue;
+        NSString *full = [bridge stringByAppendingPathComponent:name];
+        struct stat st;
+        if (lstat(full.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (st.st_uid != mobileUid || st.st_gid != mobileGid) {
+            chown(full.fileSystemRepresentation, mobileUid, mobileGid);
+        }
+        chmod(full.fileSystemRepresentation, 0644);
+    }
 }
 
 - (void)tick {
     NSDictionary *cfg = SMSRelayVoiceLoadConfig();
     if (cfg == nil) return;
+    if (self.tickInFlight) return;
+    [self repairBridgePermissions];
     NSString *baseURL = cfg[@"base_url"];
     NSString *token = cfg[@"token"];
     NSArray<NSString *> *extraDirs = cfg[@"extra_dirs"];
     NSURL *policyURL = [NSURL URLWithString:[baseURL stringByAppendingString:kVoicePolicyEndpoint]];
     if (policyURL == nil) return;
 
+    self.tickInFlight = YES;
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:policyURL];
     req.HTTPMethod = @"GET";
     req.timeoutInterval = 6.0;
@@ -377,19 +502,27 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
     __weak typeof(self) weakSelf = self;
     NSURLSessionDataTask *task = [self.session dataTaskWithRequest:req
                                                  completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        if (error != nil || ![response isKindOfClass:[NSHTTPURLResponse class]]) return;
-        NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
-        if (status < 200 || status >= 300 || data.length == 0 || data.length > 32768) return;
-        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (![obj isKindOfClass:[NSDictionary class]]) return;
-        NSDictionary *policy = (NSDictionary *)obj;
-        // Always write policy to sandbox bridge first so window close / expiry takes effect promptly.
-        SMSRelayWritePolicyToBridge(policy);
-        if ([policy[@"enabled"] boolValue]) {
-            dispatch_async(weakSelf.workQueue, ^{
-                [weakSelf scanAndUploadRecordingsWithBaseURL:baseURL token:token extraDirs:extraDirs policy:policy];
-            });
+        NSDictionary *policy = nil;
+        if (error == nil && [response isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
+            if (status >= 200 && status < 300 && data.length > 0 && data.length <= 32768) {
+                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([obj isKindOfClass:[NSDictionary class]]) {
+                    policy = (NSDictionary *)obj;
+                }
+            }
         }
+        dispatch_async(weakSelf.workQueue, ^{
+            weakSelf.tickInFlight = NO;
+            // Always update bridge policy first so window close / expiry takes
+            // effect promptly.
+            if (policy != nil) {
+                SMSRelayWritePolicyToBridge(policy);
+            }
+            // Always scan after tick (even if policy fetch failed or window just
+            // closed): recordings already made by our hook must be uploaded.
+            [weakSelf scanAndUploadRecordingsWithBaseURL:baseURL token:token extraDirs:extraDirs policy:policy];
+        });
     }];
     [task resume];
 }
@@ -420,8 +553,13 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
 
-    if (self.uploadedKeys.count > 2048) {
-        [self.uploadedKeys removeAllObjects];
+    // Clean up stale attempt bookkeeping older than 15 minutes.
+    NSArray<NSString *> *attemptKeys = self.uploadAttemptTimes.allKeys;
+    for (NSString *k in attemptKeys) {
+        if (now - [self.uploadAttemptTimes[k] doubleValue] > 900.0) {
+            [self.uploadAttemptTimes removeObjectForKey:k];
+            [self.uploadedKeys removeObject:k];
+        }
     }
 
     for (NSDictionary *target in targets) {
@@ -436,16 +574,23 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
             NSString *fullPath = [dir stringByAppendingPathComponent:name];
             struct stat st;
             if (lstat(fullPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-            if (st.st_size <= 1024 || st.st_size > (off_t)kVoiceMaxAudioBytes) continue;
+            if (st.st_size <= 256 || st.st_size > (off_t)kVoiceMaxAudioBytes) continue;
             if (!SMSRelayVoiceShouldSyncFile(isOwn, name, (NSTimeInterval)st.st_mtime, policy, now)) continue;
             NSString *dedupKey = [NSString stringWithFormat:@"%@|%lld|%ld", fullPath, (long long)st.st_size, (long)st.st_mtime];
             if ([self.uploadedKeys containsObject:dedupKey]) continue;
-            [self.uploadedKeys addObject:dedupKey];
+            if ([self.inFlightUploadKeys containsObject:dedupKey]) continue;
+            // Back off 15s after a failed attempt for the same file version.
+            NSTimeInterval lastAttempt = [self.uploadAttemptTimes[dedupKey] doubleValue];
+            if (lastAttempt > 0 && now - lastAttempt < 15.0) continue;
+            [self.inFlightUploadKeys addObject:dedupKey];
+            self.uploadAttemptTimes[dedupKey] = @(now);
+            os_log_info(SMSRelayVoiceLog(), "voice_upload_start name=%{public}@ size=%lld own=%d", name, (long long)st.st_size, isOwn);
             [self uploadFileAtPath:fullPath
                           filename:name
                          extension:ext
                              mtime:(long)st.st_mtime
                               size:(long long)st.st_size
+                                own:isOwn
                            baseURL:baseURL
                              token:token
                           dedupKey:dedupKey];
@@ -458,12 +603,13 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
                extension:(NSString *)ext
                    mtime:(long)mtime
                     size:(long long)size
+                    own:(BOOL)own
                  baseURL:(NSString *)baseURL
                    token:(NSString *)token
                 dedupKey:(NSString *)dedupKey {
     NSData *audioData = [NSData dataWithContentsOfFile:fullPath];
-    if (audioData.length <= 1024 || audioData.length > kVoiceMaxAudioBytes) {
-        [self.uploadedKeys removeObject:dedupKey];
+    if (audioData.length <= 256 || audioData.length > kVoiceMaxAudioBytes) {
+        [self.inFlightUploadKeys removeObject:dedupKey];
         return;
     }
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
@@ -499,15 +645,15 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
         @"sim_slot": @0,
         @"metadata": meta,
     } mutableCopy];
-    if ([ext isEqualToString:@"wav"] && size > 44) {
-        // 16kHz * 16-bit * mono = 32000 bytes/sec
-        payload[@"duration_seconds"] = @(((double)size - 44.0) / 32000.0);
+    if ([ext isEqualToString:@"wav"] && audioData.length > 44) {
+        double duration = SMSRelayWAVDurationSeconds(audioData);
+        payload[@"duration_seconds"] = @(duration > 0 ? duration : ((double)(audioData.length - 44) / 32000.0));
     }
 
     NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingSortedKeys error:nil];
     NSURL *endpoint = [NSURL URLWithString:[baseURL stringByAppendingString:kVoiceIngestEndpoint]];
     if (body.length == 0 || endpoint == nil) {
-        [self.uploadedKeys removeObject:dedupKey];
+        [self.inFlightUploadKeys removeObject:dedupKey];
         return;
     }
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:endpoint];
@@ -522,16 +668,52 @@ static void SMSRelayWritePolicyToBridge(NSDictionary *policy) {
     __weak typeof(self) weakSelf = self;
     NSURLSessionDataTask *task = [self.session dataTaskWithRequest:req
                                                  completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        (void)data;
         NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
-        if (error != nil || status < 200 || status >= 300) {
-            dispatch_async(weakSelf.workQueue, ^{
-                [weakSelf.uploadedKeys removeObject:dedupKey];
-            });
-            os_log_error(SMSRelayVoiceLog(), "voice_upload_failed status=%{public}ld", (long)status);
-            return;
+        NSString *detail = nil;
+        if (data.length > 0 && data.length <= 8192) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                id otp = ((NSDictionary *)parsed)[@"otp_code"] ?: @"none";
+                id conf = ((NSDictionary *)parsed)[@"confidence"] ?: @"?";
+                detail = [NSString stringWithFormat:@"otp=%@ conf=%@", otp, conf];
+            }
         }
-        os_log_info(SMSRelayVoiceLog(), "voice_upload_accepted status=%{public}ld", (long)status);
+        dispatch_async(weakSelf.workQueue, ^{
+            [weakSelf.inFlightUploadKeys removeObject:dedupKey];
+            weakSelf.uploadAttemptTimes[dedupKey] = @([[NSDate date] timeIntervalSince1970]);
+            if (error != nil || status < 200 || status >= 300) {
+                [weakSelf.uploadedKeys removeObject:dedupKey];
+                os_log_error(SMSRelayVoiceLog(), "voice_upload_failed status=%{public}ld", (long)status);
+                NSString *bridge = SMSRelayVoiceBridgeDir();
+                if (bridge != nil && own) {
+                    SMSRelayAppendBridgeStatus(bridge, [NSString stringWithFormat:@"upload_fail file=%@ status=%ld err=%ld", filename, (long)status, (long)error.code]);
+                }
+                return;
+            }
+            [weakSelf.uploadedKeys addObject:dedupKey];
+            os_log_info(SMSRelayVoiceLog(), "voice_upload_accepted status=%{public}ld", (long)status);
+            NSString *bridge = SMSRelayVoiceBridgeDir();
+            if (bridge != nil) {
+                SMSRelayAppendBridgeStatus(bridge, [NSString stringWithFormat:@"upload_ok file=%@ status=%ld %@", filename, (long)status, detail ?: @""]);
+            }
+            if (own && bridge != nil) {
+                // Move processed recordings out of the top-level scan folder so a
+                // WebMessage restart never re-uploads them, while keeping the audio
+                // on disk for diagnostics.
+                NSString *archiveDir = [bridge stringByAppendingPathComponent:@"uploaded"];
+                [[NSFileManager defaultManager] createDirectoryAtPath:archiveDir withIntermediateDirectories:YES
+                                                           attributes:@{NSFilePosixPermissions: @(0755)} error:nil];
+                chmod(archiveDir.fileSystemRepresentation, 0755);
+                NSString *dest = [archiveDir stringByAppendingPathComponent:filename];
+                if (access(dest.fileSystemRepresentation, F_OK) == 0) {
+                    dest = [archiveDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%ld_%@", (long)[[NSDate date] timeIntervalSince1970], filename]];
+                }
+                if (![[NSFileManager defaultManager] moveItemAtPath:fullPath toPath:dest error:nil]) {
+                    // Fallback: remove original if move failed (already accepted by server).
+                    unlink(fullPath.fileSystemRepresentation);
+                }
+            }
+        });
     }];
     [task resume];
 }
